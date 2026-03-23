@@ -1,0 +1,174 @@
+import os
+import pickle
+import numpy as np
+import pandas as pd
+
+from itertools import product
+from statsmodels.tsa.arima.model import ARIMA
+from hmmlearn.hmm import GaussianHMM
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans
+
+
+# ============================================================
+# Paths
+# ============================================================
+BASE_DIR = r"C:\Users\Daniel\Documents\FYP"
+MODEL_DIR = os.path.join(BASE_DIR, "Models", "ARIMA")
+os.makedirs(MODEL_DIR, exist_ok=True)
+
+
+# ============================================================
+# Utilities
+# ============================================================
+def save_latents_and_regimes(z, regimes, run_name):
+    np.save(os.path.join(MODEL_DIR, f"{run_name}_latents.npy"), z)
+    np.save(os.path.join(MODEL_DIR, f"{run_name}_regimes.npy"), regimes)
+
+
+def save_hmm(hmm, run_name):
+    with open(os.path.join(MODEL_DIR, f"{run_name}_hmm.pkl"), "wb") as f:
+        pickle.dump(hmm, f)
+
+
+def save_arima(arima_result, run_name):
+    with open(os.path.join(MODEL_DIR, f"{run_name}_arima.pkl"), "wb") as f:
+        pickle.dump(arima_result, f)
+
+def select_arima_order(x, max_p=5, max_q=5):
+    best_aic = np.inf
+    best_order = (1, 0, 0)
+    
+    for p, q in product(range(max_p + 1), range(max_q + 1)):
+        if p == 0 and q == 0:
+            continue
+        try:
+            model = ARIMA(x, order=(p, 0, q))
+            result = model.fit()
+            if result.aic < best_aic:
+                best_aic = result.aic
+                best_order = (p, 0, q)
+        except Exception:
+            continue
+    
+    print(f"AIC-selected order: {best_order}, AIC: {best_aic:.2f}")
+    return best_order
+
+# ============================================================
+# Data Loading
+# ============================================================
+def load_sp500(path):
+    df = pd.read_excel(path)
+
+    prices = df["sp500"].values.astype(np.float64)
+    returns = np.diff(np.log(prices))
+
+    return returns
+
+
+# ============================================================
+# HMM
+# ============================================================
+def fit_hmm(latent, n_components=4):
+    hmm = GaussianHMM(
+        n_components=n_components,
+        covariance_type="diag",
+        n_iter=500,
+        tol=1e-4,
+        random_state=42
+    )
+
+    # k-means initialisation
+    kmeans = KMeans(n_clusters=n_components, random_state=42, n_init=10)
+    kmeans.fit(latent)
+    
+    hmm = GaussianHMM(
+        n_components=n_components,
+        covariance_type="diag",
+        n_iter=500,
+        tol=1e-4,
+        random_state=42,
+        init_params=""      # disable default random init
+    )
+    
+    # set means from k-means
+    hmm.startprob_ = np.ones(n_components) / n_components
+    hmm.transmat_ = np.full((n_components, n_components), 1/n_components)
+    hmm.means_ = kmeans.cluster_centers_
+    hmm.covars_ = np.ones((n_components, 1)) * np.var(latent)
+    hmm.fit(latent)
+    regimes = hmm.predict(latent)
+    return hmm, regimes
+
+
+# ============================================================
+# ARIMA + HMM
+# ============================================================
+def train_arima_hmm(
+    x,
+    arima_order= None,
+    n_states=4,
+    run_name="arima_run_001"
+):
+    """
+    x: (T,) log returns
+    """
+    if arima_order is None:
+        arima_order = select_arima_order(x)
+        print(f"AIC-selected ARIMA order: {arima_order}")
+    # ---------- ARIMA ----------
+    arima = ARIMA(x, order=arima_order)
+    arima_res = arima.fit()
+
+    # ---------- Latent state = residuals ----------
+    z = arima_res.resid.reshape(-1, 1)
+
+    # ---------- Stabilise for HMM ----------
+    scaler = StandardScaler()
+    z_np = scaler.fit_transform(z)
+
+    # prevent zero-variance / dead regimes
+    z_np += np.random.normal(0, 1e-4, size=z_np.shape)
+
+    # ---------- HMM ----------
+    hmm, regimes = fit_hmm(z_np, n_components=n_states)
+
+    # ---------- Save ----------
+    save_arima(arima_res, run_name)
+    save_latents_and_regimes(z_np, regimes, run_name)
+    save_hmm(hmm, run_name)
+
+    return arima_res, z_np, regimes, hmm
+
+
+# ============================================================
+# Main
+# ============================================================
+if __name__ == "__main__":
+
+    DATA_PATH = r"C:\Users\Daniel\Documents\FYP\Data\sp500.xlsx"
+
+    returns = load_sp500(DATA_PATH)
+
+    arima_model, z_latent, regimes, hmm_model = train_arima_hmm(
+        returns,
+        arima_order=None,
+        n_states=4,
+        run_name="arima_hmm_001"
+    )
+
+    print("ARIMA + HMM training complete")
+    print("Latent shape:", z_latent.shape)
+    print("Unique regimes:", np.unique(regimes))
+    
+
+    returns = load_sp500(DATA_PATH)
+
+    regime_df = pd.DataFrame({
+        'return': returns,
+        'regime': regimes
+    })
+
+    stats = regime_df.groupby('regime')['return'].agg(['mean', 'std', 'count'])
+    stats['sharpe'] = stats['mean'] / stats['std']
+    print(stats)

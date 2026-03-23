@@ -1,0 +1,527 @@
+import os
+import pickle
+import numpy as np
+import pandas as pd
+import warnings
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+
+from hmmlearn.hmm import GaussianHMM
+from sklearn.preprocessing import StandardScaler
+
+from statsmodels.tools.sm_exceptions import ConvergenceWarning
+warnings.filterwarnings("ignore", category=ConvergenceWarning)
+
+
+# ============================================================
+# Paths
+# ============================================================
+BASE_DIR = r"C:\Users\Daniel\Documents\FYP"
+MODEL_DIR = os.path.join(BASE_DIR, "Models", "HMM")
+os.makedirs(MODEL_DIR, exist_ok=True)
+
+
+# ============================================================
+# Utilities
+# ============================================================
+def save_latents_and_regimes(z, regimes, run_name):
+    np.save(os.path.join(MODEL_DIR, f"{run_name}_latents.npy"), z)
+    np.save(os.path.join(MODEL_DIR, f"{run_name}_regimes.npy"), regimes)
+
+
+def save_hmm(hmm, run_name):
+    with open(os.path.join(MODEL_DIR, f"{run_name}_hmm.pkl"), "wb") as f:
+        pickle.dump(hmm, f)
+
+
+# ============================================================
+# Data Loading
+# ============================================================
+def load_sp500_excess(sp500_path, tbill_path):
+    """
+    Load S&P 500 log returns and subtract monthly risk-free rate
+    to produce excess returns, matching Guidolin & Timmermann (2007).
+    """
+    df     = pd.read_excel(sp500_path)
+    prices = df["sp500"].values.astype(np.float64)
+    returns = np.diff(np.log(prices))
+
+    tbill = pd.read_csv(tbill_path, parse_dates=["observation_date"])
+    tbill = tbill.rename(columns={"observation_date": "date", "TB3MS": "rate"})
+    tbill = tbill.dropna()
+    tbill["monthly_rate"] = tbill["rate"] / 100 / 12
+
+    df_dates   = pd.read_excel(sp500_path, parse_dates=["Date"])
+    sp500_dates = df_dates["Date"].values[1:]
+
+    tbill = tbill.set_index("date")
+    tbill_aligned = tbill["monthly_rate"].reindex(
+        pd.DatetimeIndex(sp500_dates), method="nearest"
+    ).values
+
+    excess_returns = returns - tbill_aligned
+
+    print(f"Returns mean:          {returns.mean():.4f}")
+    print(f"Excess returns mean:   {excess_returns.mean():.4f}")
+    print(f"T-bill mean (monthly): {tbill_aligned.mean():.4f}")
+
+    return excess_returns, returns
+
+
+# ============================================================
+# NBER Loading
+# ============================================================
+def load_nber(nber_path, dates):
+    """
+    Load NBER recession indicator (USREC from FRED) and align to
+    sample dates.  Returns a binary integer array (1 = recession month).
+
+    Expects a CSV with columns [observation_date, USREC].
+    """
+    nber = pd.read_csv(nber_path, parse_dates=["observation_date"])
+    nber = nber.rename(columns={"observation_date": "date", "USREC": "recession"})
+    nber = nber.set_index("date")
+
+    aligned = (
+        nber["recession"]
+        .reindex(pd.DatetimeIndex(dates), method="nearest")
+        .fillna(0)
+        .astype(int)
+        .values
+    )
+    return aligned
+
+
+def _shade_recessions(ax, dates, nber):
+    """
+    Shade NBER recession periods in grey on a given axes object.
+    Consecutive recession months are grouped into contiguous bands.
+    """
+    date_index   = pd.DatetimeIndex(dates)
+    in_recession = False
+    rec_start    = None
+
+    for date, flag in zip(date_index, nber):
+        if flag == 1 and not in_recession:
+            rec_start    = date
+            in_recession = True
+        elif flag == 0 and in_recession:
+            ax.axvspan(rec_start, date, color="red", alpha=0.25, linewidth=0)
+            in_recession = False
+
+    # close a recession that runs to the end of the sample
+    if in_recession:
+        ax.axvspan(rec_start, date_index[-1], color="red", alpha=0.25, linewidth=0)
+
+
+# ============================================================
+# HMM Fitting
+# ============================================================
+def fit_hmm_univariate(series, n_components, n_iter=1000, n_restarts=50, tol=1e-6):
+    """
+    Fit a Gaussian HMM with full covariance on a univariate series.
+    Multiple random restarts guard against local optima.
+    Best model (highest log-likelihood) is returned.
+    """
+    X          = series.reshape(-1, 1)
+    best_hmm   = None
+    best_score = -np.inf
+
+    for seed in range(n_restarts):
+        try:
+            hmm = GaussianHMM(
+                n_components=n_components,
+                covariance_type="full",
+                n_iter=n_iter,
+                tol=tol,
+                random_state=seed,
+            )
+            hmm.fit(X)
+            score = hmm.score(X)
+            if score > best_score:
+                best_score = score
+                best_hmm   = hmm
+        except Exception:
+            continue
+
+    if best_hmm is None:
+        raise RuntimeError(f"All restarts failed for k={n_components}")
+
+    return best_hmm, best_score
+
+
+# ============================================================
+# Model Selection
+# ============================================================
+def count_hmm_params(n_components):
+    """
+    Free parameters in a univariate Gaussian HMM with full covariance:
+        startprob:  (k - 1)
+        transmat:   k * (k - 1)
+        means:      k
+        variances:  k
+    """
+    return (n_components - 1) + n_components * (n_components - 1) + 2 * n_components
+
+
+def select_n_states(series, k_range=range(2, 7), n_iter=1000, n_restarts=50):
+    """
+    Fit HMMs for each k in k_range.  Report AIC and BIC.
+    Returns the k selected by BIC (more conservative penalty).
+    """
+    T       = len(series)
+    results = []
+
+    print(f"\n{'k':>4}  {'LogLik':>12}  {'n_params':>8}  {'AIC':>12}  {'BIC':>12}")
+    print("-" * 56)
+
+    for k in k_range:
+        hmm, log_lik = fit_hmm_univariate(
+            series, n_components=k, n_iter=n_iter, n_restarts=n_restarts
+        )
+        p   = count_hmm_params(k)
+        aic = -2 * log_lik + 2 * p
+        bic = -2 * log_lik + p * np.log(T)
+
+        results.append({"k": k, "hmm": hmm, "log_lik": log_lik,
+                         "n_params": p, "aic": aic, "bic": bic})
+        print(f"{k:>4}  {log_lik:>12.2f}  {p:>8}  {aic:>12.2f}  {bic:>12.2f}")
+
+    results_df = pd.DataFrame(
+        [{k: v for k, v in r.items() if k != "hmm"} for r in results]
+    )
+
+    best_bic_k = results_df.loc[results_df["bic"].idxmin(), "k"]
+    best_aic_k = results_df.loc[results_df["aic"].idxmin(), "k"]
+    print(f"\nBIC selects k = {best_bic_k}")
+    print(f"AIC selects k = {best_aic_k}")
+
+    return results, results_df, best_bic_k
+
+
+def plot_information_criteria(results_df, save_path=None):
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.plot(results_df["k"], results_df["bic"], marker="o", label="BIC")
+    ax.plot(results_df["k"], results_df["aic"], marker="s", label="AIC",
+            linestyle="--")
+    ax.set_xlabel("Number of states (k)")
+    ax.set_ylabel("Information criterion")
+    ax.set_title("HMM model selection: BIC and AIC")
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path, dpi=150)
+        print(f"Saved IC plot to {save_path}")
+    plt.show()
+
+
+# ============================================================
+# Regime Labelling
+# ============================================================
+def label_regimes(returns, regimes, n_components):
+    """
+    Assign post-hoc labels to HMM states based on mean return ordering.
+    Handles k = 2, 3, and 4+ cleanly.
+    """
+    regime_df = pd.DataFrame({"return": returns, "regime": regimes})
+    stats     = regime_df.groupby("regime")["return"].agg(["mean", "std", "count"])
+    stats["sharpe"] = stats["mean"] / stats["std"]
+
+    print("\nRegime statistics (pre-labelling):")
+    print(stats.round(5))
+
+    ordered_states = stats["mean"].sort_values().index.tolist()
+    crash_idx      = ordered_states[0]
+    bull_idx       = ordered_states[-1]
+    remaining      = ordered_states[1:-1]
+
+    if len(remaining) == 0:
+        label_map = {crash_idx: "crash", bull_idx: "bull"}
+    elif len(remaining) == 1:
+        label_map = {
+            crash_idx:    "crash",
+            remaining[0]: "slow_growth",
+            bull_idx:     "bull",
+        }
+    else:
+        bear_idx        = remaining[0]
+        slow_growth_idx = remaining[-1]
+
+        if stats.loc[bear_idx, "mean"] > 0:
+            print(
+                f"\nWARNING: Intermediate low state (HMM state {bear_idx}) has "
+                f"positive mean {stats.loc[bear_idx, 'mean']:.4f}. "
+                f"The data may not support a distinct bear regime at k={n_components}."
+            )
+
+        label_map = {
+            crash_idx:       "crash",
+            bear_idx:        "bear",
+            slow_growth_idx: "slow_growth",
+            bull_idx:        "bull",
+        }
+
+    print("\nRegime label mapping:")
+    for idx, lbl in label_map.items():
+        print(
+            f"  HMM state {idx} → {lbl:<12} "
+            f"mean={stats.loc[idx, 'mean']:+.4f}  "
+            f"std={stats.loc[idx, 'std']:.4f}  "
+            f"sharpe={stats.loc[idx, 'sharpe']:+.4f}  "
+            f"n={int(stats.loc[idx, 'count'])}"
+        )
+
+    labelled_regimes = np.array([label_map[r] for r in regimes])
+    return label_map, labelled_regimes, stats
+
+
+# ============================================================
+# NBER Correlation Report
+# ============================================================
+def report_nber_correlations(labelled_regimes, nber, label_map):
+    """
+    Report point-biserial correlations between each regime indicator
+    and the NBER recession dummy, mirroring G&T Table 2 footnote 6.
+    """
+    print("\nCorrelation of regime indicators with NBER recession dates:")
+    for label in sorted(set(label_map.values())):
+        indicator = (labelled_regimes == label).astype(float)
+        corr      = np.corrcoef(indicator, nber)[0, 1]
+        print(f"  {label:<12}  r = {corr:+.3f}")
+
+
+# ============================================================
+# Smoothed State Probability Plot  (with NBER overlay)
+# ============================================================
+def plot_smoothed_probs(hmm, series, dates, label_map, run_name,
+                        nber=None, save_dir=None):
+    """
+    Plot filtered state probabilities over time, with optional NBER
+    recession shading, mirroring G&T Figure 1.
+
+    Parameters
+    ----------
+    hmm       : fitted GaussianHMM
+    series    : np.ndarray (T,)  standardised series passed to HMM
+    dates     : array-like (T,)  datetime objects aligned to series
+    label_map : dict {hmm_state_index: label_string}
+    run_name  : str
+    nber      : np.ndarray (T,) of 0/1, or None
+                Grey recession bands are overlaid when provided.
+    save_dir  : str or None
+    """
+    X          = series.reshape(-1, 1)
+    posteriors = hmm.predict_proba(X)        # (T, k) filtered probabilities
+    date_index = pd.DatetimeIndex(dates)
+    k          = hmm.n_components
+
+    # order panels: crash first, bull last
+    label_order = ["crash", "bear", "slow_growth", "bull", "recovery"]
+    panel_order = sorted(
+        label_map.keys(),
+        key=lambda idx: label_order.index(label_map[idx])
+        if label_map[idx] in label_order else 99
+    )
+
+    fig, axes = plt.subplots(k, 1, figsize=(13, 2.8 * k), sharex=True)
+    if k == 1:
+        axes = [axes]
+
+    for panel_idx, state_idx in enumerate(panel_order):
+        ax    = axes[panel_idx]
+        label = label_map[state_idx]
+
+        # --- state probability ---
+        ax.fill_between(date_index, posteriors[:, state_idx],
+                        alpha=0.65, color="steelblue")
+        ax.plot(date_index, posteriors[:, state_idx],
+                color="steelblue", linewidth=0.6, alpha=0.8)
+
+        # --- NBER recession shading ---
+        if nber is not None:
+            _shade_recessions(ax, dates, nber)
+
+        ax.set_ylabel(label, fontsize=11, fontweight="bold")
+        ax.set_ylim(0, 1.05)
+        ax.set_yticks([0, 0.5, 1.0])
+        ax.grid(True, alpha=0.2, linestyle="--")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        # legend on first panel only
+        if panel_idx == 0:
+            handles = [
+                mpatches.Patch(color="steelblue", alpha=0.65,
+                               label="State probability"),
+            ]
+            if nber is not None:
+                handles.append(
+                    mpatches.Patch(color="red", alpha=0.4,
+                                   label="NBER recession")
+                )
+            ax.legend(handles=handles, loc="upper right",
+                      fontsize=9, framealpha=0.7)
+
+    axes[-1].set_xlabel("Date", fontsize=11)
+    title = f"Filtered state probabilities — {run_name}"
+    if nber is not None:
+        title += "\nGrey shading: NBER recession periods"
+    fig.suptitle(title, fontsize=12, y=1.01)
+    plt.tight_layout()
+
+    if save_dir:
+        path = os.path.join(save_dir, f"{run_name}_state_probs.png")
+        plt.savefig(path, dpi=150, bbox_inches="tight")
+        print(f"Saved state probability plot to {path}")
+    plt.show()
+
+
+# ============================================================
+# Main HMM Pipeline
+# ============================================================
+def train_hmm_baseline(
+    excess_returns,
+    raw_returns,
+    dates,
+    k_range=range(2, 7),
+    force_k=None,
+    n_iter=1000,
+    n_restarts=50,
+    nber_path=None,
+    run_name="hmm_baseline_001",
+):
+    """
+    Full baseline HMM pipeline on univariate excess returns.
+
+    Steps
+    -----
+    1. Standardise excess returns.
+    2. BIC/AIC model selection across k_range (unless force_k is set).
+    3. Fit selected model with multiple restarts.
+    4. Post-hoc regime labelling.
+    5. NBER external validation and overlay plot.
+    6. Save all outputs.
+    """
+
+    # ---- 1. Standardise ----
+    scaler   = StandardScaler()
+    X_scaled = scaler.fit_transform(excess_returns.reshape(-1, 1)).ravel()
+
+    # ---- 2. Model selection ----
+    if force_k is not None:
+        print(f"\nSkipping model selection — using forced k={force_k}")
+        selected_k = force_k
+        ic_df      = None
+    else:
+        ic_results, ic_df, selected_k = select_n_states(
+            X_scaled, k_range=k_range, n_iter=n_iter, n_restarts=n_restarts
+        )
+        plot_information_criteria(
+            ic_df,
+            save_path=os.path.join(MODEL_DIR, f"{run_name}_ic_plot.png")
+        )
+
+    # ---- 3. Fit selected model ----
+    print(f"\nFitting final HMM with k={selected_k} ...")
+    hmm, log_lik = fit_hmm_univariate(
+        X_scaled, n_components=selected_k,
+        n_iter=n_iter, n_restarts=n_restarts
+    )
+    regimes  = hmm.predict(X_scaled.reshape(-1, 1))
+    print(f"Final model log-likelihood: {log_lik:.2f}")
+
+    # ---- 4. Post-hoc labelling ----
+    label_map, labelled_regimes, stats = label_regimes(
+        excess_returns, regimes, selected_k
+    )
+
+    # ---- 5. NBER ----
+    nber = None
+    if nber_path is not None:
+        nber = load_nber(nber_path, dates)
+        report_nber_correlations(labelled_regimes, nber, label_map)
+    else:
+        print(
+            "\nNo NBER path provided — skipping external validation.\n"
+            "Download USREC from https://fred.stlouisfed.org/series/USREC "
+            "and pass as nber_path to enable this."
+        )
+
+    # ---- 6. Plot ----
+    plot_smoothed_probs(
+        hmm, X_scaled, dates, label_map, run_name,
+        nber=nber,
+        save_dir=MODEL_DIR
+    )
+
+    # ---- 7. Save ----
+    save_latents_and_regimes(X_scaled.reshape(-1, 1), regimes, run_name)
+    save_hmm(hmm, run_name)
+    np.save(
+        os.path.join(MODEL_DIR, f"{run_name}_labelled_regimes.npy"),
+        labelled_regimes
+    )
+    with open(os.path.join(MODEL_DIR, f"{run_name}_label_map.pkl"), "wb") as f:
+        pickle.dump(label_map, f)
+    if ic_df is not None:
+        ic_df.to_csv(
+            os.path.join(MODEL_DIR, f"{run_name}_ic_results.csv"), index=False
+        )
+
+    print(f"\nAll outputs saved to {MODEL_DIR}")
+    return hmm, regimes, labelled_regimes, label_map, X_scaled, ic_df
+
+
+# ============================================================
+# Main
+# ============================================================
+if __name__ == "__main__":
+
+    DATA_PATH  = r"C:\Users\Daniel\Documents\FYP\Data\sp500.xlsx"
+    TBILL_PATH = r"C:\Users\Daniel\Documents\FYP\Data\TB3MS.csv"
+    NBER_PATH  = r"C:\Users\Daniel\Documents\FYP\Data\USREC.csv"
+
+    excess_returns, raw_returns = load_sp500_excess(DATA_PATH, TBILL_PATH)
+
+    df_dates = pd.read_excel(DATA_PATH, parse_dates=["Date"])
+    dates    = df_dates["Date"].values[1:]
+
+    hmm_model, regimes, labelled_regimes, label_map, X_scaled, ic_df = train_hmm_baseline(
+        excess_returns=excess_returns,
+        raw_returns=raw_returns,
+        dates=dates,
+        k_range=range(2, 7),
+        force_k=None,           # set to 2 to skip selection
+        n_iter=1000,
+        n_restarts=50,
+        nber_path=NBER_PATH,
+        run_name="hmm_baseline_001",
+    )
+    # ── Regime duration and transition matrix ──────────────────────────────────
+    print("\nTransition matrix:")
+    trans_df = pd.DataFrame(
+        hmm_model.transmat_,
+        index=[label_map[i] for i in range(hmm_model.n_components)],
+        columns=[label_map[i] for i in range(hmm_model.n_components)]
+    )
+    print(trans_df.round(4))
+
+    print("\nAverage regime durations:")
+    for i in range(hmm_model.n_components):
+        p_ii     = hmm_model.transmat_[i, i]
+        duration = 1 / (1 - p_ii)
+        label    = label_map[i]
+        print(f"  {label:<12}  p_ii = {p_ii:.4f}   avg duration = {duration:.1f} months")
+
+    # Final regime statistics for reporting
+    regime_df = pd.DataFrame({
+        "return":        raw_returns,
+        "excess_return": excess_returns,
+        "regime":        labelled_regimes,
+    })
+    stats = regime_df.groupby("regime")[["return", "excess_return"]].agg(
+        ["mean", "std", "count"]
+    )
+    print("\nFinal regime statistics (raw and excess returns):")
+    print(stats.round(5))

@@ -1,0 +1,491 @@
+import os
+import torch
+import torch.nn as nn
+import numpy as np
+import pandas as pd
+import joblib
+
+from torchdiffeq import odeint
+from hmmlearn.hmm import GaussianHMM
+from sklearn.preprocessing import StandardScaler
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+
+# ============================================================
+# Device
+# ============================================================
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}")
+
+
+# ============================================================
+# Data Loading  (identical to v1)
+# ============================================================
+def load_sp500_augmented(path, tbill_path=None, window=20):
+    df      = pd.read_excel(path)
+    prices  = df["sp500"].values.astype(np.float32)
+    returns = np.diff(np.log(prices)).astype(np.float32)
+    dates   = df["Date"].values[1:]
+
+    if tbill_path is not None:
+        tbill = pd.read_csv(tbill_path, parse_dates=["observation_date"])
+        tbill = tbill.rename(columns={"observation_date": "date", "TB3MS": "rate"})
+        tbill = tbill.dropna().set_index("date")
+        tbill["monthly_rate"] = tbill["rate"] / 100 / 12
+        rf = tbill["monthly_rate"].reindex(
+            pd.DatetimeIndex(dates), method="nearest"
+        ).values.astype(np.float32)
+        returns = returns - rf
+
+    ret_s      = pd.Series(returns)
+    volatility = ret_s.rolling(window).std().bfill().fillna(0).values.astype(np.float32)
+    momentum   = ret_s.rolling(window).sum().bfill().fillna(0).values.astype(np.float32)
+
+    gains    = np.maximum(returns, 0)
+    losses   = np.maximum(-returns, 0)
+    avg_gain = pd.Series(gains).rolling(window).mean().bfill().fillna(0).values
+    avg_loss = pd.Series(losses).rolling(window).mean().bfill().fillna(0).values
+    rs  = avg_gain / (avg_loss + 1e-8)
+    rsi = (100 - (100 / (1 + rs))).astype(np.float32)
+
+    features = np.stack([returns, volatility, momentum, rsi], axis=-1)
+
+    scaler   = StandardScaler()
+    features = scaler.fit_transform(features).astype(np.float32)
+
+    x = torch.tensor(features, dtype=torch.float32)
+    return x, prices[1:], dates, returns, scaler
+
+
+# ============================================================
+# Save Utilities
+# ============================================================
+def save_model(model, path):
+    torch.save(model.state_dict(), path)
+
+def save_latents_and_regimes(latents, regimes, prefix):
+    np.save(prefix + "_latents.npy", latents)
+    np.save(prefix + "_regimes.npy", regimes)
+
+def save_hmm(hmm, path):
+    joblib.dump(hmm, path)
+
+
+# ============================================================
+# Fourier Time Encoder  (identical to v1)
+# ============================================================
+class FourierTimeEncoder(nn.Module):
+    """
+    γ(t) = [sin(ω₁t), cos(ω₁t), ..., sin(ω₈t), cos(ω₈t)]
+    Frequencies are learnable, initialised log-uniformly over [0.01, 10].
+    Output dimension: 2 * n_freq = 16.
+    """
+    def __init__(self, n_freq=8):
+        super().__init__()
+        init = torch.exp(torch.linspace(np.log(0.01), np.log(10.0), n_freq))
+        self.freqs   = nn.Parameter(init)
+        self.out_dim = 2 * n_freq
+
+    def forward(self, t_scalar):
+        angles = self.freqs * t_scalar
+        return torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+
+
+# ============================================================
+# Regime-Aware ODE Function  (v2 contribution)
+# ============================================================
+class RegimeClassifier(nn.Module):
+    """
+    Maps latent state z → probability distribution over n_regimes.
+    p = softmax(MLP(z))
+    """
+    def __init__(self, latent_dim, n_regimes=2):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(latent_dim, 64),
+            nn.Tanh(),
+            nn.Linear(64, 32),
+            nn.Tanh(),
+            nn.Linear(32, n_regimes),
+        )
+
+    def forward(self, z):
+        return torch.softmax(self.net(z), dim=-1)   # (..., n_regimes)
+
+
+class RegimeODEFunc(nn.Module):
+    """
+    Regime-aware blended ODE dynamics (Section 2.2.5):
+
+        dz/dt = Σᵢ pᵢ(z) · fᵢ(z)
+
+    where pᵢ(z) is the regime probability and fᵢ is the regime-specific
+    dynamics network.  Both networks share the same architecture as the
+    single dynamics network in v1: latent_dim → 128 → 128 → latent_dim.
+
+    In practice the two networks may collapse to similar outputs during
+    training (the documented failure mode of v2), but the architecture
+    is kept faithful to the methodology specification.
+    """
+    def __init__(self, latent_dim, n_regimes=2):
+        super().__init__()
+        self.n_regimes  = n_regimes
+        self.classifier = RegimeClassifier(latent_dim, n_regimes)
+
+        # one dynamics network per regime
+        self.regime_nets = nn.ModuleList([
+            nn.Sequential(
+                nn.Linear(latent_dim, 128),
+                nn.Tanh(),
+                nn.Linear(128, 128),
+                nn.Tanh(),
+                nn.Linear(128, latent_dim),
+            )
+            for _ in range(n_regimes)
+        ])
+
+    def forward(self, t, z):
+        """
+        t : scalar (unused by the network, required by torchdiffeq API)
+        z : (..., latent_dim)
+        """
+        probs = self.classifier(z)          # (..., n_regimes)
+
+        # compute each regime's dynamics and blend by probability
+        blended = torch.zeros_like(z)
+        for i, net in enumerate(self.regime_nets):
+            fi = net(z)                     # (..., latent_dim)
+            pi = probs[..., i:i+1]          # (..., 1)  — broadcast over latent dim
+            blended = blended + pi * fi
+
+        return blended
+
+
+# ============================================================
+# NODE v2
+# ============================================================
+class NODEv2(nn.Module):
+    """
+    Architecture (Section 2.2.5):
+
+    Identical to v1 except the single ODE function is replaced by
+    regime-aware blended dynamics:
+        dz/dt = Σᵢ pᵢ(z) · fᵢ(z),   i ∈ {bull, crash}
+
+    Encoder  : [Features(4D) + Time(16D)] → 128 → 64 → Latent(32D)
+    ODE      : RegimeODEFunc (blended)
+    Decoders : Latent(32) → 64 → 32 → 1  (return)
+               Latent(32) → 64 → 32 → 1+ (volatility, Softplus)
+    """
+    def __init__(self, input_dim=4, n_freq=8, latent_dim=32, n_regimes=2):
+        super().__init__()
+        self.latent_dim   = latent_dim
+        self.time_encoder = FourierTimeEncoder(n_freq=n_freq)
+        enc_in = input_dim + self.time_encoder.out_dim   # 4 + 16 = 20
+
+        # --- encoder (identical to v1) ---
+        self.encoder = nn.Sequential(
+            nn.Linear(enc_in, 128),
+            nn.Tanh(),
+            nn.Linear(128, 64),
+            nn.Tanh(),
+            nn.Linear(64, latent_dim),
+        )
+
+        # --- regime-aware ODE dynamics (v2 change) ---
+        self.odefunc = RegimeODEFunc(latent_dim, n_regimes=n_regimes)
+
+        # --- return decoder (identical to v1) ---
+        self.return_decoder = nn.Sequential(
+            nn.Linear(latent_dim, 64),
+            nn.Tanh(),
+            nn.Linear(64, 32),
+            nn.Tanh(),
+            nn.Linear(32, 1),
+        )
+
+        # --- volatility decoder (identical to v1) ---
+        self.vol_decoder = nn.Sequential(
+            nn.Linear(latent_dim, 64),
+            nn.Tanh(),
+            nn.Linear(64, 32),
+            nn.Tanh(),
+            nn.Linear(32, 1),
+            nn.Softplus(),
+        )
+
+    def encode_sequence(self, x, t_indices):
+        """
+        Vectorised Fourier encoding + mean pooling → z0.
+        x         : (T, 4)
+        t_indices : (T,)
+        returns   : (latent_dim,)
+        """
+        angles  = t_indices.unsqueeze(-1) * self.time_encoder.freqs.unsqueeze(0)
+        gamma_t = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+        x_enc   = torch.cat([x, gamma_t], dim=-1)   # (T, 20)
+        z0      = self.encoder(x_enc).mean(dim=0)    # (latent_dim,)
+        return z0
+
+    def forward(self, x, t_indices):
+        """
+        x         : (T, 4)
+        t_indices : (T,)  float [0, 1, ..., T-1]
+
+        Returns
+        -------
+        ret_hat  : (T, 1)
+        vol_hat  : (T, 1)
+        zt       : (T, latent_dim)
+        dz_dt    : (T, latent_dim)
+        regime_p : (T, n_regimes)  — regime probabilities at each timestep
+        """
+        z0 = self.encode_sequence(x, t_indices)
+
+        zt = odeint(self.odefunc, z0, t_indices,
+                    method="dopri5", rtol=1e-3, atol=1e-4)   # (T, latent_dim)
+
+        ret_hat = self.return_decoder(zt)   # (T, 1)
+        vol_hat = self.vol_decoder(zt)      # (T, 1)
+
+        # derivatives for smoothness loss — vectorised (no loop)
+        dz_dt = self.odefunc(t_indices[0], zt)   # (T, latent_dim)
+
+        # regime probabilities at each latent state (for diagnostics)
+        with torch.no_grad():
+            regime_p = self.odefunc.classifier(zt)   # (T, n_regimes)
+
+        return ret_hat, vol_hat, zt, dz_dt, regime_p
+
+
+# ============================================================
+# HMM Fitting Helper  (identical to v1)
+# ============================================================
+def fit_hmm_on_latents(z_np, n_components=2, n_iter=500, n_restarts=10):
+    best_hmm   = None
+    best_score = -np.inf
+
+    for seed in range(n_restarts):
+        try:
+            hmm = GaussianHMM(
+                n_components=n_components,
+                covariance_type="full",
+                n_iter=n_iter,
+                random_state=seed,
+            )
+            hmm.fit(z_np)
+            score = hmm.score(z_np)
+            if score > best_score:
+                best_score = score
+                best_hmm   = hmm
+        except Exception:
+            continue
+
+    return best_hmm, best_score
+
+
+# ============================================================
+# Regime Collapse Diagnostic
+# ============================================================
+def check_regime_collapse(regime_p_np, threshold=0.05):
+    """
+    Detect whether the regime-aware blending has collapsed to a
+    degenerate solution.
+
+    A collapse is flagged when the average probability assigned to any
+    regime falls below `threshold` across the full sample, indicating
+    that one dynamics network is being effectively ignored.
+
+    Parameters
+    ----------
+    regime_p_np : np.ndarray (T, n_regimes)
+    threshold   : float
+
+    Returns
+    -------
+    collapsed : bool
+    """
+    mean_probs = regime_p_np.mean(axis=0)
+    print("\nRegime classifier mean probabilities:")
+    for i, p in enumerate(mean_probs):
+        label = "crash" if i == 0 else "bull"
+        print(f"  Regime {i} ({label}): {p:.4f}")
+
+    collapsed = any(p < threshold for p in mean_probs)
+    if collapsed:
+        print(
+            f"\nWARNING: Regime collapse detected. One or more regimes have mean "
+            f"probability below {threshold}. The blended dynamics have degenerated "
+            f"to a single-network solution, consistent with the documented v2 "
+            f"failure mode (Section 2.2.5)."
+        )
+    else:
+        print("\nNo collapse detected — both regimes are being actively used.")
+
+    return collapsed
+
+
+# ============================================================
+# Training
+# ============================================================
+def train_node_v2(
+    x,
+    returns,
+    n_freq           = 8,
+    latent_dim       = 32,
+    n_regimes        = 2,
+    epochs           = 2000,
+    lr               = 1e-3,
+    hmm_update_every = 50,
+    n_hmm_components = 2,
+    w_vol            = 0.5,
+    w_smooth         = 0.01,
+    w_hmm            = 0.05,
+    grad_clip        = 1.0,
+    save_dir         = r"C:\Users\Daniel\Documents\FYP\Models\NODE_v2",
+):
+    """
+    Train NODE v2.  Loss function identical to v1:
+        L = return_loss + 0.5*vol_loss + 0.01*smooth_loss - 0.05*hmm_loglik
+
+    The regime-aware blending is entirely internal to the ODE function
+    and requires no additional loss term — the standard loss provides
+    sufficient signal for the classifier to specialise, in principle.
+    Collapse of the regime classifier is monitored and reported.
+    """
+    os.makedirs(save_dir, exist_ok=True)
+
+    T         = x.shape[0]
+    t_indices = torch.arange(T, dtype=torch.float32).to(device)
+    x         = x.to(device)
+
+    ret_target = torch.tensor(returns, dtype=torch.float32).unsqueeze(-1).to(device)
+    vol_target = (
+        pd.Series(returns).rolling(20).std().bfill().fillna(0).values
+        .astype(np.float32)
+    )
+    vol_target = torch.tensor(vol_target, dtype=torch.float32).unsqueeze(-1).to(device)
+
+    model     = NODEv2(
+        input_dim=4, n_freq=n_freq,
+        latent_dim=latent_dim, n_regimes=n_regimes
+    ).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    scheduler = ReduceLROnPlateau(
+        optimizer, mode="min", factor=0.5, patience=100, min_lr=1e-6
+    )
+    mse = nn.MSELoss()
+
+    current_hmm    = None
+    current_loglik = 0.0
+
+    print(f"\nTraining NODE v2  |  T={T}  latent_dim={latent_dim}"
+          f"  n_regimes={n_regimes}  epochs={epochs}")
+    print(f"Loss weights: vol={w_vol}  smooth={w_smooth}  hmm={w_hmm}")
+    print("-" * 70)
+
+    for epoch in range(epochs):
+        model.train()
+        optimizer.zero_grad()
+
+        ret_hat, vol_hat, zt, dz_dt, _ = model(x, t_indices)
+
+        return_loss = mse(ret_hat, ret_target)
+        vol_loss    = mse(vol_hat, vol_target)
+        smooth_loss = (dz_dt ** 2).mean()
+
+        if epoch % hmm_update_every == 0:
+            z_np = zt.detach().cpu().numpy()
+            hmm_temp, loglik = fit_hmm_on_latents(
+                z_np, n_components=n_hmm_components, n_iter=100, n_restarts=3
+            )
+            if hmm_temp is not None:
+                current_hmm    = hmm_temp
+                current_loglik = loglik
+
+        total_loss = (
+            return_loss
+            + w_vol    * vol_loss
+            + w_smooth * smooth_loss
+            - w_hmm    * current_loglik
+        )
+
+        total_loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        optimizer.step()
+        scheduler.step(total_loss)
+
+        if epoch % 100 == 0:
+            lr_now = optimizer.param_groups[0]["lr"]
+            print(
+                f"Epoch {epoch:>5}  |  "
+                f"ret={return_loss.item():.5f}  "
+                f"vol={vol_loss.item():.5f}  "
+                f"smooth={smooth_loss.item():.5f}  "
+                f"hmm_ll={current_loglik:.2f}  |  "
+                f"lr={lr_now:.2e}"
+            )
+
+    # ── Final evaluation ──────────────────────────────────────────────────
+    model.eval()
+    with torch.no_grad():
+        ret_hat, vol_hat, zt, _, regime_p = model(x, t_indices)
+
+    z_np        = zt.cpu().numpy()
+    regime_p_np = regime_p.cpu().numpy()
+
+    # regime collapse diagnostic
+    collapsed = check_regime_collapse(regime_p_np)
+
+    print("\nFitting final HMM on converged latents ...")
+    hmm_final, final_loglik = fit_hmm_on_latents(
+        z_np, n_components=n_hmm_components, n_iter=500, n_restarts=10
+    )
+    regimes_final = hmm_final.predict(z_np)
+    print(f"Final HMM log-likelihood: {final_loglik:.2f}")
+
+    # ── Save ──────────────────────────────────────────────────────────────
+    prefix = os.path.join(save_dir, "node_v2")
+    save_model(model, prefix + "_model.pt")
+    save_latents_and_regimes(z_np, regimes_final, prefix)
+    save_hmm(hmm_final, prefix + "_hmm.pkl")
+    np.save(prefix + "_ret_hat.npy",   ret_hat.cpu().numpy())
+    np.save(prefix + "_vol_hat.npy",   vol_hat.cpu().numpy())
+    np.save(prefix + "_regime_p.npy",  regime_p_np)
+    np.save(prefix + "_collapsed.npy", np.array([collapsed]))
+
+    print(f"\nAll outputs saved to {save_dir}")
+    return model, z_np, regimes_final, hmm_final, ret_hat.cpu().numpy(), regime_p_np
+
+
+# ============================================================
+# Main
+# ============================================================
+if __name__ == "__main__":
+
+    DATA_PATH  = r"C:\Users\Daniel\Documents\FYP\Data\sp500.xlsx"
+    TBILL_PATH = r"C:\Users\Daniel\Documents\FYP\Data\TB3MS.csv"
+    SAVE_DIR   = r"C:\Users\Daniel\Documents\FYP\Models\NODE_v2"
+
+    x, prices, dates, returns, scaler = load_sp500_augmented(
+        DATA_PATH, tbill_path=TBILL_PATH, window=20
+    )
+
+    model, z_latent, regimes, hmm_model, ret_hat, regime_p = train_node_v2(
+        x              = x,
+        returns        = returns,
+        n_freq         = 8,
+        latent_dim     = 32,
+        n_regimes      = 2,
+        epochs         = 2000,
+        lr             = 1e-3,
+        hmm_update_every  = 50,
+        n_hmm_components  = 2,
+        w_vol          = 0.5,
+        w_smooth       = 0.01,
+        w_hmm          = 0.05,
+        grad_clip      = 1.0,
+        save_dir       = SAVE_DIR,
+    )
+
+    print("\nFirst 10 regimes:", regimes[:10])
+    print("Regime counts:", np.bincount(regimes))

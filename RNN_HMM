@@ -1,0 +1,347 @@
+import torch
+import torch.nn as nn
+from hmmlearn.hmm import GaussianHMM
+import pandas as pd
+import numpy as np
+import os
+import joblib
+
+# --------------------
+# Device
+# --------------------
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# --------------------
+# Data Loading
+# --------------------
+def load_sp500(path, vol_window=20):
+    df = pd.read_excel(path)
+    prices = df["sp500"].values.astype(np.float32)
+    returns = np.diff(np.log(prices))
+    dates = df["Date"].values[1:]
+
+    # technical indicators
+    s = pd.Series(returns)
+
+    # 1. raw returns
+    ret = returns
+
+    # 2. realized volatility
+    vol = s.rolling(vol_window).std().bfill().values
+
+    # 3. momentum (rolling cumulative return)
+    momentum = s.rolling(vol_window).sum().bfill().values
+
+    # 4. RSI
+    delta = s.diff()
+    gain = delta.clip(lower=0).rolling(vol_window).mean()
+    loss = -delta.clip(upper=0).rolling(vol_window).mean()
+    rs = gain / (loss + 1e-6)
+    rsi = (100 - (100 / (1 + rs))).bfill().values
+
+    features = np.column_stack([ret, vol, momentum, rsi]).astype(np.float32)
+
+    x = torch.tensor(features, dtype=torch.float32)  # shape (T, 4)
+    return x, prices[1:], dates, returns
+
+# --------------------
+# Save Utilities
+# --------------------
+def save_torch_model(model, path):
+    torch.save(model.state_dict(), path)
+def save_latents_and_regimes(latents, regimes, path_prefix):
+    np.save(path_prefix + "_latents.npy", latents)
+    np.save(path_prefix + "_regimes.npy", regimes)
+def save_hmm(hmm, path):
+    joblib.dump(hmm, path)
+
+# --------------------
+# Regime Summary Statistics
+# --------------------
+def print_regime_summary(returns, regimes, n_components=4):
+    """
+    Print per-regime summary statistics for economic interpretability check.
+    Matches the evaluation criteria in Section 2.4.2.
+    """
+    regime_df = pd.DataFrame({
+        'return': returns,
+        'regime': regimes
+    })
+
+    stats = regime_df.groupby('regime')['return'].agg(['mean', 'std', 'count'])
+    stats['sharpe'] = stats['mean'] / stats['std']
+    stats['ann_return'] = stats['mean'] * 12
+    stats['ann_vol'] = stats['std'] * np.sqrt(12)
+    stats['ann_sharpe'] = stats['ann_return'] / stats['ann_vol']
+    stats['pct_obs'] = stats['count'] / stats['count'].sum() * 100
+
+    print("\n" + "="*65)
+    print("REGIME SUMMARY STATISTICS")
+    print("="*65)
+    print(f"{'Regime':<10} {'Mean Ret':>10} {'Std':>10} {'Sharpe':>10} "
+          f"{'Ann Ret':>10} {'Ann Vol':>10} {'Ann SR':>10} "
+          f"{'Count':>8} {'% Obs':>8}")
+    print("-"*65)
+
+    for regime_idx, row in stats.iterrows():
+        print(f"{regime_idx:<10} {row['mean']:>10.4f} {row['std']:>10.4f} "
+              f"{row['sharpe']:>10.4f} {row['ann_return']:>10.4f} "
+              f"{row['ann_vol']:>10.4f} {row['ann_sharpe']:>10.4f} "
+              f"{int(row['count']):>8} {row['pct_obs']:>7.1f}%")
+
+    print("="*65)
+
+    # duration analysis
+    print("\nREGIME DURATION ANALYSIS")
+    print("="*65)
+    durations = {i: [] for i in range(n_components)}
+    current_regime = regimes[0]
+    current_duration = 1
+
+    for r in regimes[1:]:
+        if r == current_regime:
+            current_duration += 1
+        else:
+            durations[current_regime].append(current_duration)
+            current_regime = r
+            current_duration = 1
+    durations[current_regime].append(current_duration)
+
+    print(f"{'Regime':<10} {'Avg Duration':>14} {'Min':>8} "
+          f"{'Max':>8} {'N Spells':>10}")
+    print("-"*65)
+
+    for regime_idx, dur_list in durations.items():
+        if len(dur_list) > 0:
+            print(f"{regime_idx:<10} {np.mean(dur_list):>14.1f} "
+                  f"{np.min(dur_list):>8} {np.max(dur_list):>8} "
+                  f"{len(dur_list):>10}")
+
+    print("="*65)
+
+    # transition matrix
+    print("\nTRANSITION MATRIX (empirical)")
+    print("="*65)
+    trans_counts = np.zeros((n_components, n_components))
+    for t in range(len(regimes) - 1):
+        trans_counts[regimes[t], regimes[t+1]] += 1
+    trans_probs = trans_counts / (trans_counts.sum(axis=1, keepdims=True) + 1e-6)
+
+    header = f"{'':>10}" + "".join([f"  → {i:>6}" for i in range(n_components)])
+    print(header)
+    for i in range(n_components):
+        row_str = f"From {i:>4}:" + "".join([f"  {trans_probs[i,j]:>8.4f}"
+                                              for j in range(n_components)])
+        print(row_str)
+
+    print("="*65)
+
+    # economic plausibility flags
+    print("\nECONOMIC PLAUSIBILITY CHECKS")
+    print("="*65)
+    n_switches = sum(1 for t in range(len(regimes)-1) if regimes[t] != regimes[t+1])
+    print(f"Total regime switches: {n_switches} "
+          f"({'OK' if 10 <= n_switches <= 20 else 'WARNING: outside 10-20 range'})")
+
+    sharpe_spread = stats['ann_sharpe'].max() - stats['ann_sharpe'].min()
+    print(f"Annualised Sharpe spread: {sharpe_spread:.4f} "
+          f"({'OK' if sharpe_spread > 0.5 else 'WARNING: regimes not distinct'})")
+
+    dominant_regime_pct = stats['pct_obs'].max()
+    print(f"Dominant regime coverage: {dominant_regime_pct:.1f}% "
+          f"({'OK' if dominant_regime_pct < 80 else 'WARNING: regime imbalance'})")
+
+    avg_duration_all = np.mean([d for durs in durations.values() for d in durs])
+    print(f"Overall avg duration: {avg_duration_all:.1f} months "
+          f"({'OK' if 6 <= avg_duration_all <= 36 else 'WARNING: outside 6-36 month range'})")
+
+    print("="*65)
+
+    return stats
+
+# --------------------
+# RNN Definition
+# --------------------
+class RNNLatent(nn.Module):
+    def __init__(self, input_dim, latent_dim):
+        super().__init__()
+        self.rnn = nn.LSTM(input_dim, latent_dim, batch_first=True)
+        self.decoder = nn.Linear(latent_dim, input_dim)
+
+    def forward(self, x):
+        z, _ = self.rnn(x.unsqueeze(0))
+        z = z.squeeze(0)
+        x_hat = self.decoder(z)
+        return x_hat, z
+    
+def fit_hmm_train(z_np, n_components=4, n_iter=100):
+    """
+    Lightweight HMM for use during training loop.
+    Uses default random initialisation to avoid empty cluster issues
+    with poorly formed early latent spaces.
+    """
+    hmm = GaussianHMM(
+        n_components=n_components,
+        covariance_type="diag",
+        n_iter=n_iter,
+        tol=1e-4,
+        random_state=42
+    )
+    hmm.fit(z_np)
+    return hmm
+
+
+def fit_hmm_final(z_np, n_components=4, n_iter=500, max_attempts=10):
+    """
+    Full HMM for final regime detection.
+    Uses k-means initialisation on converged latent space.
+    Retries with different random seeds until all n_components states are occupied.
+    """
+    from sklearn.cluster import KMeans
+
+    def fix_transmat(transmat, floor=0.01):
+        transmat = np.where(np.isfinite(transmat), transmat, floor)
+        transmat = np.clip(transmat, floor, 1.0)
+        transmat = transmat / transmat.sum(axis=1, keepdims=True)
+        return transmat
+
+    for attempt in range(max_attempts):
+        kmeans = KMeans(n_clusters=n_components, random_state=attempt, n_init=10)
+        kmeans.fit(z_np)
+
+        hmm = GaussianHMM(
+            n_components=n_components,
+            covariance_type="diag",
+            n_iter=n_iter,
+            tol=1e-4,
+            random_state=attempt,
+            init_params=""
+        )
+        hmm.startprob_ = np.ones(n_components) / n_components
+        hmm.transmat_ = np.full((n_components, n_components), 1 / n_components)
+        hmm.means_ = kmeans.cluster_centers_
+        hmm.covars_ = np.tile(
+            np.var(z_np, axis=0) + 1e-4,
+            (n_components, 1)
+        )
+
+        try:
+            hmm.fit(z_np)
+            regimes = hmm.predict(z_np)
+        except Exception as e:
+            print(f"Attempt {attempt + 1}: fit/predict failed ({e}), retrying...")
+            continue
+
+        transmat = hmm.transmat_
+        row_sums = transmat.sum(axis=1)
+        all_valid = np.all(np.isfinite(transmat)) and np.allclose(row_sums, 1.0, atol=0.01)
+        states_used = len(np.unique(regimes))
+
+        if all_valid and states_used == n_components:
+            print(f"HMM converged with all {n_components} states occupied "
+                  f"(attempt {attempt + 1})")
+            return hmm
+
+        print(f"Attempt {attempt + 1}: only {states_used} states occupied "
+              f"(valid transmat: {all_valid}), retrying...")
+
+    # Last resort: return best attempt with floored transmat
+    print(f"Warning: could not get all {n_components} states occupied after "
+          f"{max_attempts} attempts. Applying transmat floor.")
+    hmm.transmat_ = fix_transmat(hmm.transmat_)
+    return hmm
+
+# --------------------
+# Training RNN + HMM
+# --------------------
+def train_rnn_hmm(x, returns_np, latent_dim=64, epochs=2000, lr=1e-3,
+                  alpha=0.01, save_dir=r"C:\Users\Daniel\Documents\FYP\Models\RNN",
+                  n_hmm_components=4):
+
+    os.makedirs(save_dir, exist_ok=True)
+
+    model = RNNLatent(input_dim=4, latent_dim=latent_dim).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        patience=100,
+        factor=0.5,
+        min_lr=1e-6
+    )
+    loss_fn = nn.MSELoss()
+
+    x = x.to(device)
+
+    for epoch in range(epochs):
+        optimizer.zero_grad()
+        x_hat, zt = model(x)
+        recon_loss = loss_fn(x_hat.squeeze(), x.squeeze())
+
+        # Fit HMM on current latent
+        z_np = zt.detach().cpu().numpy()
+        z_np = (z_np - z_np.mean(axis=0)) / (z_np.std(axis=0) + 1e-6)
+        z_np += np.random.normal(0, 1e-4, size=z_np.shape)
+
+        try:
+            hmm = fit_hmm_train(z_np, n_components=n_hmm_components, n_iter=100)
+            hmm_loglik = hmm.score(z_np)
+        except Exception:
+            hmm_loglik = 0.0
+
+        # Total loss
+        loss = recon_loss - alpha * hmm_loglik
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        optimizer.step()
+        scheduler.step(loss)
+
+        if epoch % 100 == 0:
+            print(f"Epoch {epoch} | Recon Loss: {recon_loss.item():.6f} | "
+                f"HMM LogLik: {hmm_loglik:.6f} | Total Loss: {loss.item():.6f}")
+
+    # Final latent and HMM
+    with torch.no_grad():
+        x_hat, z_final = model(x)
+        z_final_np = z_final.cpu().numpy()
+
+    # clean latent space before final HMM
+    z_final_np = np.nan_to_num(z_final_np, nan=0.0, posinf=0.0, neginf=0.0)
+    z_final_np = (z_final_np - z_final_np.mean(axis=0)) / (z_final_np.std(axis=0) + 1e-6)
+    z_final_np += np.random.normal(0, 1e-4, size=z_final_np.shape)
+
+    # check for remaining issues
+    print(f"Latent space stats: mean={z_final_np.mean():.4f}, "
+        f"std={z_final_np.std():.4f}, "
+        f"nan={np.isnan(z_final_np).sum()}, "
+        f"inf={np.isinf(z_final_np).sum()}")
+
+    hmm_final = fit_hmm_final(z_final_np, n_components=n_hmm_components, n_iter=500)
+    regimes_final = hmm_final.predict(z_final_np)
+
+    # Save outputs
+    save_torch_model(model, os.path.join(save_dir, "rnn_model.pt"))
+    save_latents_and_regimes(z_final_np, regimes_final, os.path.join(save_dir, "rnn_output"))
+    save_hmm(hmm_final, os.path.join(save_dir, "rnn_hmm.pkl"))
+
+    print("RNN + HMM training completed and saved.")
+    print_regime_summary(returns_np, regimes_final, n_components=n_hmm_components)
+    return model, z_final_np, regimes_final, hmm_final
+
+# --------------------
+# Example usage
+# --------------------
+if __name__ == "__main__":
+    data_path = r"C:\Users\Daniel\Documents\FYP\Data\sp500.xlsx"
+    x, prices, dates, returns = load_sp500(data_path)
+
+    model, z_latent, regimes, hmm_model = train_rnn_hmm(
+        x,
+        returns_np=returns,
+        latent_dim=64,
+        epochs=2000,
+        lr=1e-3,
+        alpha=0.01,
+        n_hmm_components=4
+    )
+
+    print("First 10 regimes detected by RNN:", regimes[:10])

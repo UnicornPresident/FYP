@@ -1,0 +1,1152 @@
+"""
+analysis.py
+===========
+Evaluation and figure generation for all six models.
+
+Produces one figure per model plus cross-model comparison figures.
+All figures saved to BASE_PATH/Figures/.
+
+Models evaluated:
+    1. ARIMA
+    2. HMM (raw baseline)
+    3. RNN
+    4. NODE v1  (time encoding)
+    5. NODE v2  (regime-aware dynamics)
+    6. NODE v3  (supervised, regime-specific features)
+"""
+
+import os
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import joblib
+import torch
+import torch.nn as nn
+
+from torchdiffeq import odeint
+from hmmlearn.hmm import GaussianHMM
+from sklearn.metrics import adjusted_rand_score
+from statsmodels.tsa.arima.model import ARIMA
+from sklearn.preprocessing import StandardScaler
+
+warnings.filterwarnings("ignore")
+
+# ============================================================
+# Paths
+# ============================================================
+BASE_PATH  = r"C:\Users\Daniel\Documents\FYP"
+DATA_PATH  = os.path.join(BASE_PATH, "Data", "sp500.xlsx")
+TBILL_PATH = os.path.join(BASE_PATH, "Data", "TB3MS.csv")
+NBER_PATH  = os.path.join(BASE_PATH, "Data", "USREC.csv")
+FIG_DIR    = os.path.join(BASE_PATH, "Figures_3")
+os.makedirs(FIG_DIR, exist_ok=True)
+
+MODEL_PATHS = {
+    "ARIMA":   os.path.join(BASE_PATH, "Models", "ARIMA"),
+    "HMM":     os.path.join(BASE_PATH, "Models", "HMM"),
+    "RNN":     os.path.join(BASE_PATH, "Models", "LSTM"),
+    "NODE_v1": os.path.join(BASE_PATH, "Models", "NODE_v1"),
+    "NODE_v2": os.path.join(BASE_PATH, "Models", "NODE_v2"),
+    "NODE_v3": os.path.join(BASE_PATH, "Models", "NODE_v3"),
+}
+
+LABEL_PATH = os.path.join(
+    BASE_PATH, "Models", "HMM", "hmm_baseline_001_labelled_regimes.npy"
+)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}")
+
+
+# ============================================================
+# Colour palette  (consistent across all figures)
+# ============================================================
+COLOURS = {
+    "ARIMA":   "#2E4057",
+    "HMM":     "#1B7A6B",
+    "RNN":     "#5C6BC0",
+    "NODE_v1": "#C0392B",
+    "NODE_v2": "#E67E22",
+    "NODE_v3": "#8E44AD",
+    "crash":   "#C0392B",
+    "bull":    "#1B7A6B",
+    "nber":    "grey",
+}
+
+
+# ============================================================
+# Data Loading
+# ============================================================
+def load_data():
+    """Load S&P 500 returns, prices, dates, NBER indicator."""
+    df      = pd.read_excel(DATA_PATH)
+    prices  = df["sp500"].values.astype(np.float32)
+    returns = np.diff(np.log(prices)).astype(np.float32)
+    dates   = pd.to_datetime(df["Date"].values[1:])
+
+    # excess returns
+    tbill = pd.read_csv(TBILL_PATH, parse_dates=["observation_date"])
+    tbill = tbill.rename(columns={"observation_date": "date", "TB3MS": "rate"})
+    tbill = tbill.dropna().set_index("date")
+    tbill["monthly_rate"] = tbill["rate"] / 100 / 12
+    rf = tbill["monthly_rate"].reindex(dates, method="nearest").values.astype(np.float32)
+    excess_returns = returns - rf
+
+    # NBER
+    nber = None
+    if os.path.exists(NBER_PATH):
+        nber_df = pd.read_csv(NBER_PATH, parse_dates=["observation_date"])
+        nber_df = nber_df.rename(
+            columns={"observation_date": "date", "USREC": "recession"}
+        ).set_index("date")
+        nber = (
+            nber_df["recession"]
+            .reindex(dates, method="nearest")
+            .fillna(0).astype(int).values
+        )
+
+    return returns, excess_returns, prices[1:], dates, nber
+
+
+def load_supervised_labels():
+    raw     = np.load(LABEL_PATH, allow_pickle=True)
+    mapping = {"crash": 0, "bull": 1}
+    return np.array([mapping[r] for r in raw], dtype=np.int64)
+
+
+# ============================================================
+# Model Architecture Stubs  (for inference only)
+# ============================================================
+class ODEFunc(nn.Module):
+    def __init__(self, latent_dim):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(latent_dim, 128), nn.Tanh(),
+            nn.Linear(128, 128),        nn.Tanh(),
+            nn.Linear(128, latent_dim),
+        )
+    def forward(self, t, z):
+        return self.net(z)
+
+
+class FourierTimeEncoder(nn.Module):
+    def __init__(self, n_freq=8):
+        super().__init__()
+        init = torch.exp(torch.linspace(np.log(0.01), np.log(10.0), n_freq))
+        self.freqs   = nn.Parameter(init)
+        self.out_dim = 2 * n_freq
+    def forward(self, t_scalar):
+        angles = self.freqs * t_scalar
+        return torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+
+
+class NODEv1Inference(nn.Module):
+    def __init__(self, input_dim=4, n_freq=8, latent_dim=32):
+        super().__init__()
+        self.time_encoder = FourierTimeEncoder(n_freq)
+        enc_in = input_dim + self.time_encoder.out_dim
+        self.encoder = nn.Sequential(
+            nn.Linear(enc_in, 128), nn.Tanh(),
+            nn.Linear(128, 64),    nn.Tanh(),
+            nn.Linear(64, latent_dim),
+        )
+        self.odefunc = ODEFunc(latent_dim)
+        self.return_decoder = nn.Sequential(
+            nn.Linear(latent_dim, 64), nn.Tanh(),
+            nn.Linear(64, 32),         nn.Tanh(),
+            nn.Linear(32, 1),
+        )
+        self.vol_decoder = nn.Sequential(
+            nn.Linear(latent_dim, 64), nn.Tanh(),
+            nn.Linear(64, 32),         nn.Tanh(),
+            nn.Linear(32, 1), nn.Softplus(),
+        )
+    def forward(self, x, t_indices):
+        angles  = t_indices.unsqueeze(-1) * self.time_encoder.freqs.unsqueeze(0)
+        gamma_t = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+        x_enc   = torch.cat([x, gamma_t], dim=-1)
+        z0      = self.encoder(x_enc).mean(dim=0)
+        zt      = odeint(self.odefunc, z0, t_indices, method="dopri5",
+                         rtol=1e-3, atol=1e-4)
+        return self.return_decoder(zt), zt
+
+
+class RegimeClassifierV2(nn.Module):
+    def __init__(self, latent_dim, n_regimes=2):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(latent_dim, 64), nn.Tanh(),
+            nn.Linear(64, 32),         nn.Tanh(),
+            nn.Linear(32, n_regimes),
+        )
+    def forward(self, z):
+        return torch.softmax(self.net(z), dim=-1)
+
+
+class RegimeODEFuncV2(nn.Module):
+    def __init__(self, latent_dim, n_regimes=2):
+        super().__init__()
+        self.classifier  = RegimeClassifierV2(latent_dim, n_regimes)
+        self.regime_nets = nn.ModuleList([
+            nn.Sequential(
+                nn.Linear(latent_dim, 128), nn.Tanh(),
+                nn.Linear(128, 128),        nn.Tanh(),
+                nn.Linear(128, latent_dim),
+            ) for _ in range(n_regimes)
+        ])
+    def forward(self, t, z):
+        probs   = self.classifier(z)
+        blended = torch.zeros_like(z)
+        for i, net in enumerate(self.regime_nets):
+            blended = blended + probs[..., i:i+1] * net(z)
+        return blended
+
+
+class NODEv2Inference(nn.Module):
+    def __init__(self, input_dim=4, n_freq=8, latent_dim=32, n_regimes=2):
+        super().__init__()
+        self.time_encoder = FourierTimeEncoder(n_freq)
+        enc_in = input_dim + self.time_encoder.out_dim
+        self.encoder = nn.Sequential(
+            nn.Linear(enc_in, 128), nn.Tanh(),
+            nn.Linear(128, 64),    nn.Tanh(),
+            nn.Linear(64, latent_dim),
+        )
+        self.odefunc = RegimeODEFuncV2(latent_dim, n_regimes)
+        self.return_decoder = nn.Sequential(
+            nn.Linear(latent_dim, 64), nn.Tanh(),
+            nn.Linear(64, 32),         nn.Tanh(),
+            nn.Linear(32, 1),
+        )
+    def forward(self, x, t_indices):
+        angles  = t_indices.unsqueeze(-1) * self.time_encoder.freqs.unsqueeze(0)
+        gamma_t = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+        x_enc   = torch.cat([x, gamma_t], dim=-1)
+        z0      = self.encoder(x_enc).mean(dim=0)
+        zt      = odeint(self.odefunc, z0, t_indices, method="dopri5",
+                         rtol=1e-3, atol=1e-4)
+        return self.return_decoder(zt), zt
+
+
+class NODEv3Inference(nn.Module):
+    def __init__(self, input_dim=6, latent_dim=16, n_regimes=2):
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Linear(input_dim, 128), nn.Tanh(),
+            nn.Linear(128, 64),        nn.Tanh(),
+            nn.Linear(64, latent_dim),
+        )
+        self.odefunc = ODEFunc(latent_dim)
+        self.return_decoder = nn.Sequential(
+            nn.Linear(latent_dim, 64), nn.Tanh(),
+            nn.Linear(64, 32),         nn.Tanh(),
+            nn.Linear(32, 1),
+        )
+        self.classifier = nn.Sequential(
+            nn.Linear(latent_dim, 64), nn.Tanh(),
+            nn.Linear(64, 32),         nn.Tanh(),
+            nn.Linear(32, n_regimes),
+        )
+    def forward(self, x, t_indices):
+        z0 = self.encoder(x).mean(dim=0)
+        zt = odeint(self.odefunc, z0, t_indices, method="dopri5",
+                    rtol=1e-3, atol=1e-4)
+        return self.return_decoder(zt), zt, self.classifier(zt)
+
+
+# ============================================================
+# Feature Engineering
+# ============================================================
+def build_technical_features(returns, window=20):
+    ret_s  = pd.Series(returns)
+    vol    = ret_s.rolling(window).std().bfill().fillna(0).values.astype(np.float32)
+    mom    = ret_s.rolling(window).sum().bfill().fillna(0).values.astype(np.float32)
+    gains  = np.maximum(returns, 0)
+    losses = np.maximum(-returns, 0)
+    ag     = pd.Series(gains).rolling(window).mean().bfill().fillna(0).values
+    al     = pd.Series(losses).rolling(window).mean().bfill().fillna(0).values
+    rsi    = (100 - 100 / (1 + ag / (al + 1e-8))).astype(np.float32)
+    feats  = np.stack([returns, vol, mom, rsi], axis=-1)
+    return StandardScaler().fit_transform(feats).astype(np.float32)
+
+
+def build_regime_features(returns, window=20):
+    ret_s  = pd.Series(returns)
+    f1     = returns
+    f2     = ret_s.apply(np.sign).rolling(window).mean().bfill().fillna(0).values.astype(np.float32)
+    vol    = ret_s.rolling(window).std().bfill().fillna(0).values.astype(np.float32)
+    f3     = ((vol - vol.mean()) / (vol.std() + 1e-8)).astype(np.float32)
+    cum    = np.exp(np.cumsum(returns))
+    rmax   = pd.Series(cum).expanding().max().values
+    f4     = ((cum - rmax) / (rmax + 1e-8)).astype(np.float32)
+    trend  = ret_s.rolling(window).mean().bfill().fillna(0).values.astype(np.float32)
+    f5     = (np.abs(trend) / (vol + 1e-8)).astype(np.float32)
+    f6     = (ret_s > 0).astype(float).rolling(window).mean().bfill().fillna(0.5).values.astype(np.float32)
+    feats  = np.stack([f1, f2, f3, f4, f5, f6], axis=-1)
+    return StandardScaler().fit_transform(feats).astype(np.float32)
+
+
+# ============================================================
+# Load all model predictions and latents
+# ============================================================
+def load_all_models(returns, excess_returns):
+    """
+    Returns dict: model_name → {ret_hat, latents, regimes, hmm}
+    """
+    T         = len(returns)
+    t_indices = torch.arange(T, dtype=torch.float32).to(device)
+    results   = {}
+
+    # ── ARIMA ────────────────────────────────────────────────────────────
+    print("Loading ARIMA ...")
+    arima_pkl = os.path.join(MODEL_PATHS["ARIMA"], "arima_model.pkl")
+    if os.path.exists(arima_pkl):
+        arima_model = joblib.load(arima_pkl)
+ 
+        # robustly extract fitted values regardless of save format
+        if isinstance(arima_model, np.ndarray):
+            # saved as raw numpy array of fitted values
+            fitted = arima_model.astype(np.float32)
+        elif isinstance(arima_model, dict):
+            # saved as dict
+            raw    = arima_model.get('fitted', arima_model.get('fittedvalues'))
+            fitted = np.array(raw, dtype=np.float32)
+        elif hasattr(arima_model, 'fittedvalues'):
+            # statsmodels ARIMAResultsWrapper or similar
+            fv     = arima_model.fittedvalues
+            fitted = np.array(fv.values if hasattr(fv, 'values') else fv, dtype=np.float32)
+        else:
+            raise TypeError(f'Unrecognised ARIMA save format: {type(arima_model)}')
+ 
+        # align to T
+        if fitted.ndim > 1:
+            fitted = fitted.ravel()
+        if len(fitted) < T:
+            fitted = np.concatenate([np.zeros(T - len(fitted), dtype=np.float32), fitted])
+        fitted       = fitted[:T]
+        residuals    = excess_returns - fitted
+        arima_latent = residuals.reshape(-1, 1)
+ 
+        arima_hmm_pkl = os.path.join(MODEL_PATHS["ARIMA"], "arima_hmm.pkl")
+        if os.path.exists(arima_hmm_pkl):
+            arima_hmm = joblib.load(arima_hmm_pkl)
+        else:
+            arima_hmm = GaussianHMM(n_components=2, covariance_type="full",
+                                    n_iter=500, random_state=0)
+            arima_hmm.fit(arima_latent)
+ 
+        arima_regimes = arima_hmm.predict(arima_latent)
+        results["ARIMA"] = {
+            "ret_hat":  fitted[:T],
+            "latents":  arima_latent,
+            "regimes":  arima_regimes,
+            "hmm":      arima_hmm,
+        }
+        print("  ARIMA loaded.")
+    else:
+        print("  ARIMA pkl not found — fitting from scratch.")
+        from statsmodels.tsa.arima.model import ARIMA as ARIMAmodel
+        fit = ARIMAmodel(excess_returns, order=(1, 0, 1)).fit()
+        fitted    = fit.fittedvalues.values
+        residuals = excess_returns - fitted
+        latent    = residuals.reshape(-1, 1)
+        hmm       = GaussianHMM(n_components=2, covariance_type="full",
+                                 n_iter=500, random_state=0)
+        hmm.fit(latent)
+        results["ARIMA"] = {
+            "ret_hat": fitted,
+            "latents": latent,
+            "regimes": hmm.predict(latent),
+            "hmm":     hmm,
+        }
+
+    # ── HMM baseline ─────────────────────────────────────────────────────
+    print("Loading HMM baseline ...")
+    hmm_pkl = os.path.join(MODEL_PATHS["HMM"], "hmm_baseline_001_hmm.pkl")
+    hmm_lat = os.path.join(MODEL_PATHS["HMM"], "hmm_baseline_001_latents.npy")
+    hmm_reg = os.path.join(MODEL_PATHS["HMM"], "hmm_baseline_001_regimes.npy")
+    if os.path.exists(hmm_pkl):
+        hmm_model = joblib.load(hmm_pkl)
+        latents   = np.load(hmm_lat)
+        regimes   = np.load(hmm_reg)
+        results["HMM"] = {
+            "ret_hat": None,
+            "latents": latents,
+            "regimes": regimes,
+            "hmm":     hmm_model,
+        }
+        print("  HMM loaded.")
+    else:
+        print("  HMM pkl not found — skipping.")
+
+    # ── RNN ──────────────────────────────────────────────────────────────
+    print("Loading RNN ...")
+    rnn_latents = os.path.join(MODEL_PATHS["RNN"], "lstm_latents.npy")
+    rnn_regimes = os.path.join(MODEL_PATHS["RNN"], "lstm_regimes.npy")
+    rnn_ret     = os.path.join(MODEL_PATHS["RNN"], "lstm_ret_hat.npy")
+    rnn_hmm_pkl = os.path.join(MODEL_PATHS["RNN"], "lstm_hmm.pkl")
+    if os.path.exists(rnn_latents):
+        latents = np.load(rnn_latents)
+        regimes = np.load(rnn_regimes)
+        ret_hat = np.load(rnn_ret).squeeze() if os.path.exists(rnn_ret) else None
+        hmm     = joblib.load(rnn_hmm_pkl) if os.path.exists(rnn_hmm_pkl) else None
+        results["RNN"] = {
+            "ret_hat": ret_hat,
+            "latents": latents,
+            "regimes": regimes,
+            "hmm":     hmm,
+        }
+        print("  RNN loaded.")
+    else:
+        print("  RNN outputs not found — skipping.")
+
+    # ── NODE v1 ───────────────────────────────────────────────────────────
+    print("Loading NODE v1 ...")
+    v1_lat = os.path.join(MODEL_PATHS["NODE_v1"], "node_v1_latents.npy")
+    v1_reg = os.path.join(MODEL_PATHS["NODE_v1"], "node_v1_regimes.npy")
+    v1_ret = os.path.join(MODEL_PATHS["NODE_v1"], "node_v1_ret_hat.npy")
+    v1_hmm = os.path.join(MODEL_PATHS["NODE_v1"], "node_v1_hmm.pkl")
+    v1_mdl = os.path.join(MODEL_PATHS["NODE_v1"], "node_v1_model.pt")
+    if os.path.exists(v1_lat):
+        latents = np.load(v1_lat)
+        regimes = np.load(v1_reg)
+        ret_hat = np.load(v1_ret).squeeze() if os.path.exists(v1_ret) else None
+        hmm     = joblib.load(v1_hmm) if os.path.exists(v1_hmm) else None
+        results["NODE_v1"] = {
+            "ret_hat": ret_hat,
+            "latents": latents,
+            "regimes": regimes,
+            "hmm":     hmm,
+        }
+        print("  NODE v1 loaded.")
+    else:
+        print("  NODE v1 outputs not found — skipping.")
+
+    # ── NODE v2 ───────────────────────────────────────────────────────────
+    print("Loading NODE v2 ...")
+    v2_lat = os.path.join(MODEL_PATHS["NODE_v2"], "node_v2_latents.npy")
+    v2_reg = os.path.join(MODEL_PATHS["NODE_v2"], "node_v2_regimes.npy")
+    v2_ret = os.path.join(MODEL_PATHS["NODE_v2"], "node_v2_ret_hat.npy")
+    v2_hmm = os.path.join(MODEL_PATHS["NODE_v2"], "node_v2_hmm.pkl")
+    if os.path.exists(v2_lat):
+        latents = np.load(v2_lat)
+        regimes = np.load(v2_reg)
+        ret_hat = np.load(v2_ret).squeeze() if os.path.exists(v2_ret) else None
+        hmm     = joblib.load(v2_hmm) if os.path.exists(v2_hmm) else None
+        results["NODE_v2"] = {
+            "ret_hat": ret_hat,
+            "latents": latents,
+            "regimes": regimes,
+            "hmm":     hmm,
+        }
+        print("  NODE v2 loaded.")
+    else:
+        print("  NODE v2 outputs not found — skipping.")
+
+    # ── NODE v3 ───────────────────────────────────────────────────────────
+    print("Loading NODE v3 ...")
+    v3_lat     = os.path.join(MODEL_PATHS["NODE_v3"], "node_v3_hmm_latents.npy")
+    v3_reg_hmm = os.path.join(MODEL_PATHS["NODE_v3"], "node_v3_hmm_regimes.npy")
+    v3_reg_cls = os.path.join(MODEL_PATHS["NODE_v3"], "node_v3_cls_preds.npy")
+    v3_ret     = os.path.join(MODEL_PATHS["NODE_v3"], "node_v3_ret_hat.npy")
+    v3_hmm_pkl = os.path.join(MODEL_PATHS["NODE_v3"], "node_v3_hmm.pkl")
+    v3_ari     = os.path.join(MODEL_PATHS["NODE_v3"], "node_v3_ari.npy")
+    if os.path.exists(v3_lat):
+        latents    = np.load(v3_lat)
+        regimes    = np.load(v3_reg_hmm) if os.path.exists(v3_reg_hmm) else None
+        cls_preds  = np.load(v3_reg_cls) if os.path.exists(v3_reg_cls) else None
+        ret_hat    = np.load(v3_ret).squeeze() if os.path.exists(v3_ret) else None
+        hmm        = joblib.load(v3_hmm_pkl) if os.path.exists(v3_hmm_pkl) else None
+        ari        = float(np.load(v3_ari)[0]) if os.path.exists(v3_ari) else None
+        results["NODE_v3"] = {
+            "ret_hat":   ret_hat,
+            "latents":   latents,
+            "regimes":   regimes,
+            "cls_preds": cls_preds,
+            "hmm":       hmm,
+            "ari":       ari,
+        }
+        print("  NODE v3 loaded.")
+    else:
+        print("  NODE v3 outputs not found — skipping.")
+
+    return results
+
+
+# ============================================================
+# Metric Computation
+# ============================================================
+def compute_r2(actual_prices, ret_hat, initial_price):
+    """R² computed on reconstructed price series."""
+    pred_prices = initial_price * np.exp(np.cumsum(ret_hat))
+    ss_res = np.sum((actual_prices - pred_prices) ** 2)
+    ss_tot = np.sum((actual_prices - actual_prices.mean()) ** 2)
+    return 1 - ss_res / ss_tot, pred_prices
+
+
+def compute_rmse(actual_returns, ret_hat):
+    return np.sqrt(np.mean((actual_returns - ret_hat) ** 2))
+
+
+def compute_sharpe(returns):
+    return returns.mean() / (returns.std() + 1e-8)
+
+
+def regime_stats(returns, regimes, label_map=None):
+    """Per-regime mean, std, Sharpe, count, duration."""
+    rows = []
+    for r in np.unique(regimes):
+        mask = regimes == r
+        rts  = returns[mask]
+        mu   = rts.mean()
+        sig  = rts.std()
+        sr   = mu / (sig + 1e-8)
+        # average duration
+        segs = []
+        run  = 0
+        for flag in mask:
+            if flag:
+                run += 1
+            elif run > 0:
+                segs.append(run)
+                run = 0
+        if run > 0:
+            segs.append(run)
+        dur  = np.mean(segs) if segs else np.nan
+        label = label_map[r] if label_map else str(r)
+        rows.append({"regime": label, "mean": mu, "std": sig,
+                     "sharpe": sr, "n": int(mask.sum()), "avg_duration": dur})
+    return pd.DataFrame(rows).set_index("regime")
+
+
+def temporal_correlation(latents):
+    """Average absolute correlation between latent dims and time index."""
+    T    = latents.shape[0]
+    t    = np.arange(T, dtype=float)
+    corrs = [abs(np.corrcoef(latents[:, i], t)[0, 1])
+             for i in range(latents.shape[1])]
+    return np.mean(corrs)
+
+
+# ============================================================
+# NBER shading helper
+# ============================================================
+def shade_nber(ax, dates, nber, color="grey", alpha=0.25):
+    if nber is None:
+        return
+    in_rec   = False
+    rec_start = None
+    for d, flag in zip(dates, nber):
+        if flag == 1 and not in_rec:
+            rec_start = d
+            in_rec    = True
+        elif flag == 0 and in_rec:
+            ax.axvspan(rec_start, d, color=color, alpha=alpha, linewidth=0)
+            in_rec = False
+    if in_rec:
+        ax.axvspan(rec_start, dates[-1], color=color, alpha=alpha, linewidth=0)
+
+
+# ============================================================
+# Figure 1: Per-model regime timeline
+# ============================================================
+def fig_regime_timeline(model_name, dates, prices, regimes,
+                        nber, label_map, ret_hat=None):
+    """
+    Two-panel figure per model:
+      Top: S&P 500 price with regime shading and NBER overlay
+      Bottom: predicted vs actual returns (if ret_hat available)
+    """
+    n_panels = 2 if ret_hat is not None else 1
+    fig, axes = plt.subplots(n_panels, 1, figsize=(13, 4 * n_panels),
+                              sharex=True)
+    if n_panels == 1:
+        axes = [axes]
+
+    ax = axes[0]
+    ax.plot(dates, prices, color="black", linewidth=1.0, zorder=5)
+    shade_nber(ax, dates, nber)
+
+    for r, label in label_map.items():
+        mask  = regimes == r
+        color = COLOURS.get(label, f"C{r}")
+        ax.fill_between(dates, prices.min(), prices.max(),
+                        where=mask, alpha=0.25, color=color,
+                        label=label.capitalize())
+
+    nber_patch = mpatches.Patch(color="grey", alpha=0.4, label="NBER recession")
+    handles, lbls = ax.get_legend_handles_labels()
+    ax.legend(handles + [nber_patch], lbls + ["NBER recession"],
+              loc="upper left", fontsize=8)
+    ax.set_ylabel("S&P 500 Price")
+    ax.set_title(f"{model_name} — Regime Timeline", fontsize=11, fontweight="bold")
+    ax.grid(True, alpha=0.2)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    if ret_hat is not None:
+        ax2 = axes[1]
+        actual_returns = np.diff(np.log(prices))
+        ax2.plot(dates[1:], actual_returns, color="black",
+                 linewidth=0.8, alpha=0.7, label="Actual returns")
+        ax2.plot(dates[1:], ret_hat[1:], color=COLOURS.get(model_name, "steelblue"),
+                 linewidth=0.8, alpha=0.8, label="Predicted returns")
+        ax2.set_ylabel("Log return")
+        ax2.set_xlabel("Date")
+        ax2.legend(fontsize=8)
+        ax2.grid(True, alpha=0.2)
+        ax2.spines["top"].set_visible(False)
+        ax2.spines["right"].set_visible(False)
+    else:
+        axes[-1].set_xlabel("Date")
+
+    plt.tight_layout()
+    path = os.path.join(FIG_DIR, f"{model_name}_regime_timeline.png")
+    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"  Saved: {path}")
+
+
+# ============================================================
+# Figure 2: Latent space 2D PCA projection
+# ============================================================
+def fig_latent_pca(model_name, latents, regimes, label_map):
+    from sklearn.decomposition import PCA
+    pca  = PCA(n_components=2)
+    proj = pca.fit_transform(latents)
+
+    fig, ax = plt.subplots(figsize=(6, 5))
+    for r, label in label_map.items():
+        mask  = regimes == r
+        color = COLOURS.get(label, f"C{r}")
+        ax.scatter(proj[mask, 0], proj[mask, 1],
+                   color=color, alpha=0.5, s=18,
+                   label=label.capitalize())
+    ax.set_xlabel(f"PC1  ({pca.explained_variance_ratio_[0]:.1%})")
+    ax.set_ylabel(f"PC2  ({pca.explained_variance_ratio_[1]:.1%})")
+    ax.set_title(f"{model_name} — Latent Space (PCA)",
+                 fontsize=11, fontweight="bold")
+    ax.legend(fontsize=9)
+    ax.grid(True, alpha=0.2)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    plt.tight_layout()
+    path = os.path.join(FIG_DIR, f"{model_name}_latent_pca.png")
+    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"  Saved: {path}")
+
+
+# ============================================================
+# Figure 3: Temporal correlation diagnostic (Section 2.4.4)
+# ============================================================
+def fig_temporal_correlation(model_name, latents):
+    T    = latents.shape[0]
+    t    = np.arange(T, dtype=float)
+    corrs = [np.corrcoef(latents[:, i], t)[0, 1]
+             for i in range(latents.shape[1])]
+    avg  = np.mean(np.abs(corrs))
+
+    fig, ax = plt.subplots(figsize=(8, 3))
+    ax.bar(range(len(corrs)), corrs,
+           color=[COLOURS.get(model_name, "steelblue")] * len(corrs),
+           alpha=0.7)
+    ax.axhline(0.6,  color="red",    linestyle="--", linewidth=1.2,
+               label="Time-encoding threshold (0.6)")
+    ax.axhline(-0.6, color="red",    linestyle="--", linewidth=1.2)
+    ax.axhline(0.3,  color="orange", linestyle=":",  linewidth=1.0,
+               label="Ambiguous zone (0.3)")
+    ax.axhline(-0.3, color="orange", linestyle=":",  linewidth=1.0)
+    ax.set_xlabel("Latent dimension")
+    ax.set_ylabel("Correlation with time index")
+    ax.set_title(
+        f"{model_name} — Temporal Encoding Detection  "
+        f"(avg |corr| = {avg:.3f})",
+        fontsize=11, fontweight="bold"
+    )
+    ax.legend(fontsize=8)
+    ax.grid(True, alpha=0.2)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    plt.tight_layout()
+    path = os.path.join(FIG_DIR, f"{model_name}_temporal_correlation.png")
+    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"  Saved: {path}")
+
+
+# ============================================================
+# Figure 4: Cross-model comparison bar charts
+# ============================================================
+def fig_cross_model_comparison(summary_df):
+    """
+    Three-panel bar chart:
+      Panel 1: R² (prediction accuracy)
+      Panel 2: HMM log-likelihood (clustering quality)
+      Panel 3: Temporal correlation (latent space health)
+    """
+    models = summary_df.index.tolist()
+    colors = [COLOURS.get(m, "steelblue") for m in models]
+
+    metrics = [
+        ("r2",          "R²  (price reconstruction)",      True),
+        ("hmm_loglik",  "HMM log-likelihood",               True),
+        ("temporal_corr", "Avg |temporal correlation|",     False),
+    ]
+    metrics_available = [m for m in metrics if m[0] in summary_df.columns]
+
+    fig, axes = plt.subplots(1, len(metrics_available),
+                              figsize=(5 * len(metrics_available), 4.5))
+    if len(metrics_available) == 1:
+        axes = [axes]
+
+    for ax, (col, title, higher_better) in zip(axes, metrics_available):
+        vals = summary_df[col].values
+        bars = ax.bar(models, vals, color=colors, alpha=0.8, edgecolor="white")
+        ax.set_title(title, fontsize=9, fontweight="bold")
+        ax.set_ylabel(col)
+        ax.tick_params(axis="x", rotation=30, labelsize=8)
+        ax.grid(True, axis="y", alpha=0.3)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+        # annotate values
+        for bar, val in zip(bars, vals):
+            if not np.isnan(val):
+                ax.text(bar.get_x() + bar.get_width() / 2,
+                        bar.get_height() + 0.005 * abs(vals).max(),
+                        f"{val:.3f}", ha="center", va="bottom", fontsize=7)
+
+        arrow = "↑ better" if higher_better else "↓ better"
+        ax.set_xlabel(arrow, fontsize=8, color="grey", style="italic")
+
+    fig.suptitle("Cross-Model Performance Comparison",
+                 fontsize=12, fontweight="bold", y=1.02)
+    plt.tight_layout()
+    path = os.path.join(FIG_DIR, "cross_model_comparison.png")
+    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"  Saved: {path}")
+
+
+# ============================================================
+# Figure 5: Regime quality heatmap
+# ============================================================
+def fig_regime_quality_heatmap(all_regime_stats):
+    """
+    Heatmap of per-regime Sharpe ratios across all models.
+    Rows = models, cols = regimes.
+    """
+    model_names  = list(all_regime_stats.keys())
+    regime_labels = ["crash", "bull"]
+
+    data = np.full((len(model_names), len(regime_labels)), np.nan)
+    for i, m in enumerate(model_names):
+        df = all_regime_stats[m]
+        for j, lbl in enumerate(regime_labels):
+            if lbl in df.index:
+                data[i, j] = df.loc[lbl, "sharpe"]
+
+    fig, ax = plt.subplots(figsize=(5, 0.8 * len(model_names) + 1.5))
+    im = ax.imshow(data, cmap="RdYlGn", aspect="auto", vmin=-0.5, vmax=0.5)
+    plt.colorbar(im, ax=ax, label="Sharpe ratio")
+
+    ax.set_xticks(range(len(regime_labels)))
+    ax.set_xticklabels([r.capitalize() for r in regime_labels])
+    ax.set_yticks(range(len(model_names)))
+    ax.set_yticklabels(model_names)
+
+    for i in range(len(model_names)):
+        for j in range(len(regime_labels)):
+            if not np.isnan(data[i, j]):
+                ax.text(j, i, f"{data[i,j]:.3f}",
+                        ha="center", va="center", fontsize=8,
+                        color="black" if abs(data[i, j]) < 0.3 else "white")
+
+    ax.set_title("Per-Regime Sharpe Ratio Across Models",
+                 fontsize=11, fontweight="bold")
+    plt.tight_layout()
+    path = os.path.join(FIG_DIR, "regime_quality_heatmap.png")
+    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"  Saved: {path}")
+
+
+# ============================================================
+# Figure 6: Predicted vs actual price (all models overlaid)
+# ============================================================
+def fig_price_predictions(dates, actual_prices, pred_prices_dict):
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(13, 8), sharex=True)
+
+    ax1.plot(dates, actual_prices, color="black", linewidth=1.5,
+             label="Actual S&P 500", zorder=10)
+    for model_name, pred in pred_prices_dict.items():
+        if pred is not None:
+            ax1.plot(dates, pred,
+                     color=COLOURS.get(model_name, "steelblue"),
+                     linewidth=0.9, alpha=0.75, label=model_name)
+    ax1.set_ylabel("S&P 500 Price")
+    ax1.set_title("Predicted vs Actual S&P 500 Price", fontsize=11, fontweight="bold")
+    ax1.legend(fontsize=8, ncol=3)
+    ax1.grid(True, alpha=0.2)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+
+    for model_name, pred in pred_prices_dict.items():
+        if pred is not None:
+            err = actual_prices - pred
+            ax2.plot(dates, err,
+                     color=COLOURS.get(model_name, "steelblue"),
+                     linewidth=0.8, alpha=0.7, label=model_name)
+    ax2.axhline(0, color="black", linewidth=0.8, linestyle="--")
+    ax2.set_ylabel("Price Error (Actual − Predicted)")
+    ax2.set_xlabel("Date")
+    ax2.legend(fontsize=8, ncol=3)
+    ax2.grid(True, alpha=0.2)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    plt.tight_layout()
+    path = os.path.join(FIG_DIR, "price_predictions_all_models.png")
+    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"  Saved: {path}")
+
+
+# ============================================================
+# Figure 7: NODE v3 classifier–HMM agreement
+# ============================================================
+def fig_v3_agreement(dates, prices, hmm_regimes, cls_preds, nber):
+    label_map_int = {0: "crash", 1: "bull"}
+
+    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(13, 9), sharex=True)
+
+    for ax, regimes, title in [
+        (ax1, hmm_regimes, "NODE v3 — HMM Regimes"),
+        (ax2, cls_preds,   "NODE v3 — Classifier Regimes"),
+    ]:
+        ax.plot(dates, prices, color="black", linewidth=0.9, zorder=5)
+        shade_nber(ax, dates, nber)
+        for r, label in label_map_int.items():
+            if r in np.unique(regimes):
+                mask  = regimes == r
+                color = COLOURS.get(label, f"C{r}")
+                ax.fill_between(dates, prices.min(), prices.max(),
+                                where=mask, alpha=0.25, color=color,
+                                label=label.capitalize())
+        ax.set_ylabel("S&P 500 Price")
+        ax.set_title(title, fontsize=10, fontweight="bold")
+        ax.legend(fontsize=8)
+        ax.grid(True, alpha=0.2)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    agreement = hmm_regimes == cls_preds
+    ari        = adjusted_rand_score(cls_preds, hmm_regimes)
+    ax3.plot(dates, prices, color="black", linewidth=0.9, zorder=5)
+    ax3.fill_between(dates, prices.min(), prices.max(),
+                     where=agreement,  alpha=0.25, color="steelblue",
+                     label="Agreement")
+    ax3.fill_between(dates, prices.min(), prices.max(),
+                     where=~agreement, alpha=0.25, color="tomato",
+                     label="Disagreement")
+    ax3.set_title(
+        f"Agreement  —  label match = {agreement.mean():.1%},"
+        f"  ARI = {ari:.3f}",
+        fontsize=10, fontweight="bold"
+    )
+    ax3.set_xlabel("Date")
+    ax3.set_ylabel("S&P 500 Price")
+    ax3.legend(fontsize=8)
+    ax3.grid(True, alpha=0.2)
+    ax3.spines["top"].set_visible(False)
+    ax3.spines["right"].set_visible(False)
+
+    plt.tight_layout()
+    path = os.path.join(FIG_DIR, "NODE_v3_classifier_hmm_agreement.png")
+    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"  Saved: {path}")
+
+# ============================================================
+# Figure 8: Feature distribution shift across subperiods
+# Evidences non-stationarity of regime-specific features
+# ============================================================
+def fig_feature_nonstationarity(returns, dates):
+    """
+    Plot distributions of drawdown, volatility z-score, and sign persistence
+    across four subperiods of the sample.
+    Evidences the claim that these features have different distributions
+    across subperiods, creating an implicit temporal signal in the latent space.
+    """
+    import matplotlib.gridspec as gridspec
+    from scipy.stats import gaussian_kde
+
+    # Build regime-specific features
+    feats = build_regime_features(returns)
+    # Column order: returns, sign_persistence, vol_zscore, drawdown, trend, up_down
+    feat_indices = {
+        "Drawdown":           3,
+        "Volatility Z-Score": 2,
+        "Sign Persistence":   1,
+    }
+
+    # Define subperiods — chosen to match major structural changes in the sample
+    subperiods = [
+        ("1985-1999\n(Pre-dot-com)",   "1985-01-01", "1999-12-31", "#2471A3"),
+        ("2000-2009\n(Two crashes)",   "2000-01-01", "2009-12-31", "#C0392B"),
+        ("2010-2019\n(QE bull market)","2010-01-01", "2019-12-31", "#1E8449"),
+        ("2020-2025\n(Post-COVID)",    "2020-01-01", "2025-12-31", "#7D3C98"),
+    ]
+
+    # Build masks
+    masks = []
+    for label, start, end, color in subperiods:
+        mask = (dates >= pd.Timestamp(start)) & (dates <= pd.Timestamp(end))
+        masks.append((label, mask, color))
+
+    fig = plt.figure(figsize=(13, 9))
+    fig.suptitle(
+        "Feature Distribution Shifts Across Subperiods\n"
+        "Evidence of Non-Stationarity in Regime-Specific Features",
+        fontsize=12, fontweight="bold", y=1.01
+    )
+
+    gs = gridspec.GridSpec(2, 3, figure=fig, hspace=0.45, wspace=0.35)
+
+    for col_idx, (feat_name, feat_col) in enumerate(feat_indices.items()):
+        feat_vals = feats[:, feat_col]
+
+        # ── Top row: KDE distributions ────────────────────────────────
+        ax_kde = fig.add_subplot(gs[0, col_idx])
+        for label, mask, color in masks:
+            vals = feat_vals[mask]
+            if len(vals) < 10:
+                continue
+            kde = gaussian_kde(vals, bw_method=0.4)
+            x   = np.linspace(feat_vals.min(), feat_vals.max(), 300)
+            ax_kde.plot(x, kde(x), color=color, linewidth=1.8, label=label)
+            ax_kde.fill_between(x, kde(x), alpha=0.10, color=color)
+
+        ax_kde.set_title(feat_name, fontsize=10, fontweight="bold")
+        ax_kde.set_ylabel("Density" if col_idx == 0 else "")
+        ax_kde.set_xlabel("Standardised value")
+        ax_kde.grid(True, alpha=0.2)
+        ax_kde.spines["top"].set_visible(False)
+        ax_kde.spines["right"].set_visible(False)
+        if col_idx == 0:
+            ax_kde.legend(fontsize=7, loc="upper left")
+
+        # ── Bottom row: time series with subperiod shading ────────────
+        ax_ts = fig.add_subplot(gs[1, col_idx])
+        ax_ts.plot(dates, feat_vals, color="black", linewidth=0.6, alpha=0.6)
+
+        for label, mask, color in masks:
+            ax_ts.fill_between(dates,
+                               feat_vals.min(), feat_vals.max(),
+                               where=mask, alpha=0.18, color=color)
+
+        ax_ts.set_xlabel("Date")
+        ax_ts.set_ylabel("Standardised value" if col_idx == 0 else "")
+        ax_ts.grid(True, alpha=0.2)
+        ax_ts.spines["top"].set_visible(False)
+        ax_ts.spines["right"].set_visible(False)
+
+    # ── Summary statistics table printed to console ────────────────────
+    print("\nFeature distribution statistics by subperiod:")
+    print(f"{'Subperiod':<28} {'Feature':<22} {'Mean':>8} {'Std':>8} "
+          f"{'Min':>8} {'Max':>8}")
+    print("-" * 80)
+    for feat_name, feat_col in feat_indices.items():
+        feat_vals = feats[:, feat_col]
+        for label, mask, color in masks:
+            vals = feat_vals[mask]
+            if len(vals) == 0:
+                continue
+            period_label = label.replace("\n", " ")
+            print(f"{period_label:<28} {feat_name:<22} "
+                  f"{vals.mean():>8.3f} {vals.std():>8.3f} "
+                  f"{vals.min():>8.3f} {vals.max():>8.3f}")
+        print()
+
+    # ── Statistical test: Levene's test for equal variance ────────────
+    from scipy.stats import levene, kruskal
+    print("Statistical tests for distributional differences across subperiods:")
+    print(f"{'Feature':<22} {'Kruskal-Wallis H':>18} {'p-value':>12} "
+          f"{'Levene W':>12} {'p-value':>12}")
+    print("-" * 80)
+    for feat_name, feat_col in feat_indices.items():
+        feat_vals = feats[:, feat_col]
+        groups = [feat_vals[mask] for _, mask, _ in masks if mask.sum() > 0]
+        try:
+            H, p_kw = kruskal(*groups)
+            W, p_lv = levene(*groups)
+            print(f"{feat_name:<22} {H:>18.3f} {p_kw:>12.4f} "
+                  f"{W:>12.3f} {p_lv:>12.4f}")
+        except Exception as e:
+            print(f"{feat_name:<22}  Error: {e}")
+
+    plt.tight_layout()
+    path = os.path.join(FIG_DIR, "feature_nonstationarity.png")
+    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close()
+    print(f"\n  Saved: {path}")
+
+    
+
+# ============================================================
+# Main
+# ============================================================
+def main():
+    print("\n" + "=" * 65)
+    print("  FYP Analysis Pipeline")
+    print("=" * 65)
+
+    # ── load data ────────────────────────────────────────────────────────
+    returns, excess_returns, prices, dates, nber = load_data()
+    initial_price  = prices[0]
+    actual_prices  = prices
+    supervised_lbl = load_supervised_labels() if os.path.exists(LABEL_PATH) else None
+
+    print(f"Sample: {dates[0].date()} to {dates[-1].date()}")
+    print(f"T = {len(returns)}   NBER available: {nber is not None}")
+
+    # ── load model outputs ────────────────────────────────────────────────
+    model_outputs = load_all_models(returns, excess_returns)
+
+    # ── label maps ────────────────────────────────────────────────────────
+    def infer_label_map(regimes, returns):
+        """Assign crash/bull labels by mean return ordering."""
+        unique = np.unique(regimes)
+        means  = {r: returns[regimes == r].mean() for r in unique}
+        sorted_r = sorted(means, key=means.get)
+        if len(sorted_r) == 2:
+            return {sorted_r[0]: "crash", sorted_r[1]: "bull"}
+        return {r: f"regime_{r}" for r in unique}
+
+    # ── per-model analysis ────────────────────────────────────────────────
+    summary_rows     = {}
+    all_regime_stats = {}
+    pred_prices_dict = {}
+
+    for model_name, out in model_outputs.items():
+        print(f"\n{'─'*55}")
+        print(f"  {model_name}")
+        print(f"{'─'*55}")
+
+        regimes  = out["regimes"]
+        latents  = out["latents"]
+        ret_hat  = out["ret_hat"]
+        hmm      = out["hmm"]
+
+        if regimes is None:
+            print("  No regimes — skipping.")
+            continue
+
+        label_map = infer_label_map(regimes, returns)
+
+        # regime statistics
+        rstats = regime_stats(returns, regimes, label_map)
+        all_regime_stats[model_name] = rstats
+        print("\nRegime statistics:")
+        print(rstats.round(4))
+
+        # R² and RMSE
+        r2, pred_prices = (None, None)
+        if ret_hat is not None:
+            try:
+                r2, pred_prices = compute_r2(actual_prices, ret_hat, initial_price)
+                rmse = compute_rmse(returns, ret_hat[:len(returns)])
+                sharpe = compute_sharpe(ret_hat[:len(returns)])
+                print(f"\nPrediction metrics:")
+                print(f"  R²    = {r2:.4f}")
+                print(f"  RMSE  = {rmse:.5f}")
+                print(f"  Sharpe= {sharpe:.4f}")
+                pred_prices_dict[model_name] = pred_prices
+            except Exception as e:
+                print(f"  Prediction metric error: {e}")
+
+        # HMM log-likelihood
+        hmm_ll = None
+        if hmm is not None:
+            try:
+                hmm_ll = hmm.score(latents)
+                print(f"  HMM log-likelihood = {hmm_ll:.2f}")
+            except Exception:
+                pass
+
+        # temporal correlation
+        tc = temporal_correlation(latents)
+        print(f"  Temporal correlation (avg |corr|) = {tc:.4f}")
+        if tc > 0.6:
+            print("  ⚠  WARNING: Temporal encoding likely detected")
+        elif tc < 0.3:
+            print("  ✓  Latent space encodes dynamics not calendar time")
+
+        # ARI vs supervised labels
+        ari_vs_sup = None
+        if supervised_lbl is not None and len(supervised_lbl) == len(regimes):
+            try:
+                ari_vs_sup = adjusted_rand_score(supervised_lbl, regimes)
+                print(f"  ARI vs HMM baseline labels = {ari_vs_sup:.4f}")
+            except Exception:
+                pass
+
+        summary_rows[model_name] = {
+            "r2":            r2,
+            "hmm_loglik":    hmm_ll,
+            "temporal_corr": tc,
+            "ari_vs_sup":    ari_vs_sup,
+        }
+
+        # ── figures ──────────────────────────────────────────────────────
+        fig_regime_timeline(model_name, dates, prices, regimes,
+                            nber, label_map, ret_hat)
+
+        if latents.shape[1] >= 2:
+            fig_latent_pca(model_name, latents, regimes, label_map)
+
+        fig_temporal_correlation(model_name, latents)
+
+        # v3-specific: classifier–HMM agreement
+        if model_name == "NODE_v3" and out.get("cls_preds") is not None:
+            fig_v3_agreement(dates, prices,
+                             regimes, out["cls_preds"], nber)
+
+    # ── cross-model figures ───────────────────────────────────────────────
+    print(f"\n{'─'*55}")
+    print("  Cross-model figures")
+    print(f"{'─'*55}")
+
+    summary_df = pd.DataFrame(summary_rows).T
+    print("\nSummary table:")
+    print(summary_df.round(4))
+
+    if not summary_df.empty:
+        fig_cross_model_comparison(summary_df)
+
+    if all_regime_stats:
+        fig_regime_quality_heatmap(all_regime_stats)
+
+    if pred_prices_dict:
+        fig_price_predictions(dates, actual_prices, pred_prices_dict)
+
+    print("\nGenerating feature non-stationarity figure...")
+    fig_feature_nonstationarity(returns, dates)
+
+    # ── print final summary table ─────────────────────────────────────────
+    print(f"\n{'='*65}")
+    print("  Final Results Summary")
+    print(f"{'='*65}")
+    print(summary_df.round(4).to_string())
+    print(f"\nAll figures saved to: {FIG_DIR}")
+
+
+if __name__ == "__main__":
+    main()

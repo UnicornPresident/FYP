@@ -1,0 +1,565 @@
+import os
+import torch
+import torch.nn as nn
+import numpy as np
+import pandas as pd
+import joblib
+
+from torchdiffeq import odeint
+from hmmlearn.hmm import GaussianHMM
+from sklearn.preprocessing import StandardScaler
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+
+# ============================================================
+# Device
+# ============================================================
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}")
+
+
+# ============================================================
+# Data Loading — Regime-Specific Features  (Section 2.1.3)
+# ============================================================
+def load_sp500_regime_specific(path, tbill_path=None, window=20):
+    """
+    Load S&P 500 data and construct the six regime-specific features
+    described in Section 2.1.3.  No time features are included.
+
+    Features
+    --------
+    1. Raw log returns
+    2. Sign persistence   — rolling mean of sign(r_t)
+    3. Volatility z-score — (vol - μ_vol) / σ_vol
+    4. Drawdown           — (P_t - max(P_s, s≤t)) / max(P_s, s≤t)
+    5. Trend strength     — |rolling mean of r_t| / volatility
+    6. Up/down ratio      — rolling proportion of positive return observations
+
+    Returns
+    -------
+    x        : torch.Tensor (T, 6)  scaled feature matrix
+    prices   : np.ndarray  (T,)
+    dates    : np.ndarray  (T,)
+    returns  : np.ndarray  (T,)     raw log excess returns
+    scaler   : fitted StandardScaler
+    """
+    df      = pd.read_excel(path)
+    prices  = df["sp500"].values.astype(np.float32)
+    returns = np.diff(np.log(prices)).astype(np.float32)
+    dates   = df["Date"].values[1:]
+
+    # optional excess returns
+    if tbill_path is not None:
+        tbill = pd.read_csv(tbill_path, parse_dates=["observation_date"])
+        tbill = tbill.rename(columns={"observation_date": "date", "TB3MS": "rate"})
+        tbill = tbill.dropna().set_index("date")
+        tbill["monthly_rate"] = tbill["rate"] / 100 / 12
+        rf = tbill["monthly_rate"].reindex(
+            pd.DatetimeIndex(dates), method="nearest"
+        ).values.astype(np.float32)
+        returns = returns - rf
+
+    ret_s = pd.Series(returns)
+
+    # 1. raw returns
+    f1 = returns
+
+    # 2. sign persistence
+    f2 = ret_s.apply(np.sign).rolling(window).mean().bfill().fillna(0).values.astype(np.float32)
+
+    # 3. volatility z-score
+    vol = ret_s.rolling(window).std().bfill().fillna(0).values.astype(np.float32)
+    vol_mean = vol.mean()
+    vol_std  = vol.std() + 1e-8
+    f3 = ((vol - vol_mean) / vol_std).astype(np.float32)
+
+    # 4. drawdown from running maximum
+    cum_ret     = np.exp(np.cumsum(returns))
+    running_max = pd.Series(cum_ret).expanding().max().values
+    f4 = ((cum_ret - running_max) / (running_max + 1e-8)).astype(np.float32)
+
+    # 5. trend strength  = |rolling mean| / volatility
+    trend = ret_s.rolling(window).mean().bfill().fillna(0).values.astype(np.float32)
+    f5    = (np.abs(trend) / (vol + 1e-8)).astype(np.float32)
+
+    # 6. up/down ratio
+    f6 = (ret_s > 0).astype(float).rolling(window).mean().bfill().fillna(0.5).values.astype(np.float32)
+
+    features = np.stack([f1, f2, f3, f4, f5, f6], axis=-1)   # (T, 6)
+
+    scaler   = StandardScaler()
+    features = scaler.fit_transform(features).astype(np.float32)
+
+    x = torch.tensor(features, dtype=torch.float32)
+
+    print(f"\nRegime-specific features: {features.shape}  (no time encoding)")
+    for i, name in enumerate(["Returns", "Sign persistence", "Vol z-score",
+                               "Drawdown", "Trend strength", "Up/down ratio"]):
+        print(f"  Feature {i+1}: {name}")
+
+    return x, prices[1:], dates, returns, scaler
+
+
+# ============================================================
+# Supervised Label Loading
+# ============================================================
+def load_supervised_labels(label_path):
+    """
+    Load HMM-derived supervised labels produced by the baseline HMM
+    (Section 2.5.1).  Labels are binary: 0 = crash, 1 = bull.
+
+    Expects an .npy file of string labels ('crash' or 'bull') as
+    saved by the hmm_baseline pipeline.
+
+    Returns
+    -------
+    labels : np.ndarray (T,) of int64  {0=crash, 1=bull}
+    """
+    raw = np.load(label_path, allow_pickle=True)
+    mapping = {"crash": 0, "bull": 1}
+    labels  = np.array([mapping[r] for r in raw], dtype=np.int64)
+
+    counts = np.bincount(labels)
+    print(f"\nSupervised labels loaded: crash={counts[0]}  bull={counts[1]}")
+    return labels
+
+
+# ============================================================
+# Save Utilities
+# ============================================================
+def save_model(model, path):
+    torch.save(model.state_dict(), path)
+
+def save_latents_and_regimes(latents, regimes, prefix):
+    np.save(prefix + "_latents.npy", latents)
+    np.save(prefix + "_regimes.npy", regimes)
+
+def save_hmm(hmm, path):
+    joblib.dump(hmm, path)
+
+
+# ============================================================
+# ODE Function  (identical to v1/v2 single-network version)
+# ============================================================
+class ODEFunc(nn.Module):
+    """
+    dz/dt = NN(z)
+    NN: latent_dim → 128 (Tanh) → 128 (Tanh) → latent_dim
+    No time input — forces model to learn market dynamics only.
+    """
+    def __init__(self, latent_dim):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(latent_dim, 128),
+            nn.Tanh(),
+            nn.Linear(128, 128),
+            nn.Tanh(),
+            nn.Linear(128, latent_dim),
+        )
+
+    def forward(self, t, z):
+        return self.net(z)
+
+
+# ============================================================
+# Supervised Regime Classifier
+# ============================================================
+class RegimeClassifier(nn.Module):
+    """
+    Supervised classifier trained with cross-entropy loss on
+    HMM-derived labels (Section 2.2.6):
+        Latent(16) → 64 → 32 → 2 regimes
+    """
+    def __init__(self, latent_dim, n_regimes=2):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(latent_dim, 64),
+            nn.Tanh(),
+            nn.Linear(64, 32),
+            nn.Tanh(),
+            nn.Linear(32, n_regimes),
+        )
+
+    def forward(self, z):
+        return self.net(z)   # logits (T, n_regimes)
+
+    def predict(self, z):
+        return torch.argmax(self.forward(z), dim=-1)
+
+
+# ============================================================
+# NODE v3
+# ============================================================
+class NODEv3(nn.Module):
+    """
+    Architecture (Section 2.2.6):
+
+    Three changes from v1:
+      1. No time encoding — encoder takes features only
+      2. Six regime-specific input features instead of four technical
+      3. Supervised regime classifier trained with cross-entropy loss
+
+    Encoder  : Features(6D) → 128 → 64 → Latent(16D)
+    ODE      : dz/dt = NN(z),  NN: 16 → 128 → 128 → 16
+    Decoders : Latent(16) → 64 → 32 → 1   (return)
+               Latent(16) → 64 → 32 → 1+  (volatility, Softplus)
+    Classifier: Latent(16) → 64 → 32 → 2  (supervised, cross-entropy)
+    """
+    def __init__(self, input_dim=6, latent_dim=16, n_regimes=2):
+        super().__init__()
+        self.latent_dim = latent_dim
+
+        # --- encoder: features only, no time concatenation ---
+        self.encoder = nn.Sequential(
+            nn.Linear(input_dim, 128),
+            nn.Tanh(),
+            nn.Linear(128, 64),
+            nn.Tanh(),
+            nn.Linear(64, latent_dim),
+        )
+
+        # --- ODE dynamics ---
+        self.odefunc = ODEFunc(latent_dim)
+
+        # --- return decoder ---
+        self.return_decoder = nn.Sequential(
+            nn.Linear(latent_dim, 64),
+            nn.Tanh(),
+            nn.Linear(64, 32),
+            nn.Tanh(),
+            nn.Linear(32, 1),
+        )
+
+        # --- volatility decoder ---
+        self.vol_decoder = nn.Sequential(
+            nn.Linear(latent_dim, 64),
+            nn.Tanh(),
+            nn.Linear(64, 32),
+            nn.Tanh(),
+            nn.Linear(32, 1),
+            nn.Softplus(),
+        )
+
+        # --- supervised regime classifier ---
+        self.classifier = RegimeClassifier(latent_dim, n_regimes=n_regimes)
+
+    def encode_sequence(self, x):
+        """
+        Encode all timesteps and mean-pool to z0.
+        No time features — vectorised in a single forward pass.
+
+        x : (T, 6)
+        returns z0 : (latent_dim,)
+        """
+        z0 = self.encoder(x).mean(dim=0)   # (T, 16) → (16,)
+        return z0
+
+    def forward(self, x, t_indices):
+        """
+        x         : (T, 6)
+        t_indices : (T,)  float [0, 1, ..., T-1]
+
+        Returns
+        -------
+        ret_hat    : (T, 1)
+        vol_hat    : (T, 1)
+        zt         : (T, 16)
+        dz_dt      : (T, 16)
+        cls_logits : (T, 2)   — supervised classifier logits
+        """
+        z0 = self.encode_sequence(x)
+
+        zt = odeint(self.odefunc, z0, t_indices,
+                    method="dopri5", rtol=1e-3, atol=1e-4)   # (T, 16)
+
+        ret_hat = self.return_decoder(zt)    # (T, 1)
+        vol_hat = self.vol_decoder(zt)       # (T, 1)
+
+        # derivatives — vectorised, no loop needed since ODE is time-independent
+        dz_dt = self.odefunc(t_indices[0], zt)   # (T, 16)
+
+        # supervised classifier logits
+        cls_logits = self.classifier(zt)     # (T, 2)
+
+        return ret_hat, vol_hat, zt, dz_dt, cls_logits
+
+
+# ============================================================
+# HMM Fitting Helper  (consistent with baseline)
+# ============================================================
+def fit_hmm_on_latents(z_np, n_components=2, n_iter=500, n_restarts=10):
+    """
+    Fit a two-state Gaussian HMM with full covariance on latent states.
+    Multiple restarts, best log-likelihood returned.
+    """
+    best_hmm   = None
+    best_score = -np.inf
+
+    for seed in range(n_restarts):
+        try:
+            hmm = GaussianHMM(
+                n_components=n_components,
+                covariance_type="full",
+                n_iter=n_iter,
+                random_state=seed,
+            )
+            hmm.fit(z_np)
+            score = hmm.score(z_np)
+            if score > best_score:
+                best_score = score
+                best_hmm   = hmm
+        except Exception:
+            continue
+
+    return best_hmm, best_score
+
+
+# ============================================================
+# Classifier–HMM Agreement  (Section 2.4.3)
+# ============================================================
+def classifier_hmm_agreement(cls_preds, hmm_preds):
+    """
+    Compute agreement between supervised classifier and HMM regime
+    assignments using the adjusted rand index, as described in
+    Section 2.4.3.
+
+    State labels are aligned by matching each HMM state to the
+    classifier regime with the closest assignment overlap before
+    computing agreement, avoiding arbitrary permutation penalties.
+    """
+    from sklearn.metrics import adjusted_rand_score
+
+    # align HMM labels to classifier labels by majority vote
+    n_hmm = hmm_preds.max() + 1
+    aligned = np.zeros_like(hmm_preds)
+    for h in range(n_hmm):
+        mask    = hmm_preds == h
+        if mask.sum() == 0:
+            continue
+        # assign this HMM state to the most common classifier label
+        best_cls = np.bincount(cls_preds[mask]).argmax()
+        aligned[mask] = best_cls
+
+    ari  = adjusted_rand_score(cls_preds, aligned)
+    acc  = np.mean(cls_preds == aligned)
+
+    print(f"\nClassifier–HMM agreement:")
+    print(f"  Adjusted Rand Index : {ari:.4f}")
+    print(f"  Label accuracy      : {acc:.4f}")
+
+    return ari, acc
+
+
+# ============================================================
+# Training
+# ============================================================
+def train_node_v3(
+    x,
+    returns,
+    supervised_labels,
+    latent_dim       = 16,
+    n_regimes        = 2,
+    epochs           = 2000,
+    lr               = 1e-3,
+    hmm_update_every = 50,
+    n_hmm_components = 2,
+    w_vol            = 0.5,
+    w_smooth         = 0.01,
+    w_cls            = 4.0,
+    w_hmm            = 0.05,
+    grad_clip        = 1.0,
+    save_dir         = r"C:\Users\Daniel\Documents\FYP\Models\NODE_v3",
+):
+    """
+    Train NODE v3.  Loss function (Section 2.2.6):
+        L = return_loss
+            + 0.5  · vol_loss
+            + 0.01 · smooth_loss
+            + 0.5  · supervised_classification_loss
+            - 0.05 · hmm_loglik
+
+    Parameters
+    ----------
+    supervised_labels : np.ndarray (T,) int64  {0=crash, 1=bull}
+                        HMM-derived labels from the baseline pipeline.
+    """
+    os.makedirs(save_dir, exist_ok=True)
+
+    T         = x.shape[0]
+    t_indices = torch.arange(T, dtype=torch.float32).to(device)
+    x         = x.to(device)
+
+    # targets
+    ret_target = torch.tensor(returns, dtype=torch.float32).unsqueeze(-1).to(device)
+    vol_target = (
+        pd.Series(returns).rolling(20).std().bfill().fillna(0).values
+        .astype(np.float32)
+    )
+    vol_target  = torch.tensor(vol_target, dtype=torch.float32).unsqueeze(-1).to(device)
+    cls_target  = torch.tensor(supervised_labels, dtype=torch.long).to(device)
+
+    model     = NODEv3(input_dim=6, latent_dim=latent_dim, n_regimes=n_regimes).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    scheduler = ReduceLROnPlateau(
+        optimizer, mode="min", factor=0.5, patience=100, min_lr=1e-6
+    )
+
+    mse = nn.MSELoss()
+    ce  = nn.CrossEntropyLoss()
+
+    current_hmm    = None
+    current_loglik = 0.0
+
+    print(f"\nTraining NODE v3  |  T={T}  latent_dim={latent_dim}"
+          f"  n_regimes={n_regimes}  epochs={epochs}")
+    print(f"Loss weights: vol={w_vol}  smooth={w_smooth}"
+          f"  cls={w_cls}  hmm={w_hmm}")
+    print(f"Supervised labels: crash={int((supervised_labels==0).sum())}"
+          f"  bull={int((supervised_labels==1).sum())}")
+    print("-" * 70)
+
+    for epoch in range(epochs):
+        model.train()
+        optimizer.zero_grad()
+
+        ret_hat, vol_hat, zt, dz_dt, cls_logits = model(x, t_indices)
+
+        return_loss = mse(ret_hat, ret_target)
+        vol_loss    = mse(vol_hat, vol_target)
+        smooth_loss = (dz_dt ** 2).mean()
+        cls_loss    = ce(cls_logits, cls_target)
+
+        # periodic HMM refitting for clustering signal
+        if epoch % hmm_update_every == 0:
+            z_np = zt.detach().cpu().numpy()
+            hmm_temp, loglik = fit_hmm_on_latents(
+                z_np, n_components=n_hmm_components, n_iter=100, n_restarts=3
+            )
+            if hmm_temp is not None:
+                current_hmm    = hmm_temp
+                current_loglik = loglik
+
+        total_loss = (
+            return_loss
+            + w_vol    * vol_loss
+            + w_smooth * smooth_loss
+            + w_cls    * cls_loss
+            - w_hmm    * current_loglik
+        )
+
+        total_loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        optimizer.step()
+        scheduler.step(total_loss)
+
+        if epoch % 100 == 0:
+            lr_now = optimizer.param_groups[0]["lr"]
+            print(
+                f"Epoch {epoch:>5}  |  "
+                f"ret={return_loss.item():.5f}  "
+                f"vol={vol_loss.item():.5f}  "
+                f"smooth={smooth_loss.item():.5f}  "
+                f"cls={cls_loss.item():.5f}  "
+                f"hmm_ll={current_loglik:.2f}  |  "
+                f"lr={lr_now:.2e}"
+            )
+
+    # ── Final evaluation ──────────────────────────────────────────────────
+    model.eval()
+    with torch.no_grad():
+        ret_hat, vol_hat, zt, _, cls_logits = model(x, t_indices)
+
+    z_np      = zt.cpu().numpy()
+    cls_preds = cls_logits.argmax(dim=-1).cpu().numpy()
+
+    # classifier accuracy against supervised labels
+    cls_acc = np.mean(cls_preds == supervised_labels)
+    print(f"\nClassifier accuracy vs supervised labels: {cls_acc:.4f}")
+
+    # final HMM
+    print("Fitting final HMM on converged latents ...")
+    hmm_final, final_loglik = fit_hmm_on_latents(
+        z_np, n_components=n_hmm_components, n_iter=500, n_restarts=10
+    )
+    hmm_preds = hmm_final.predict(z_np)
+    print(f"Final HMM log-likelihood: {final_loglik:.2f}")
+
+    # classifier–HMM agreement (Section 2.4.3)
+    ari, label_acc = classifier_hmm_agreement(cls_preds, hmm_preds)
+
+    # regime statistics
+    print("\nRegime statistics (classifier assignments):")
+    for regime_id, label in enumerate(["crash", "bull"]):
+        mask = cls_preds == regime_id
+        if mask.sum() == 0:
+            print(f"  {label}: empty")
+            continue
+        mu    = returns[mask].mean()
+        sigma = returns[mask].std()
+        print(
+            f"  {label}: n={mask.sum()}  "
+            f"mean={mu:.4f}  std={sigma:.4f}  "
+            f"sharpe={mu/(sigma+1e-8):.4f}"
+        )
+
+    # ── Save ──────────────────────────────────────────────────────────────
+    prefix = os.path.join(save_dir, "node_v3")
+    save_model(model, prefix + "_model.pt")
+    save_latents_and_regimes(z_np, hmm_preds,  prefix + "_hmm")
+    save_latents_and_regimes(z_np, cls_preds,  prefix + "_cls")
+    save_hmm(hmm_final, prefix + "_hmm.pkl")
+    np.save(prefix + "_ret_hat.npy",      ret_hat.cpu().numpy())
+    np.save(prefix + "_vol_hat.npy",      vol_hat.cpu().numpy())
+    np.save(prefix + "_cls_preds.npy",    cls_preds)
+    np.save(prefix + "_ari.npy",          np.array([ari]))
+    np.save(prefix + "_cls_acc.npy",      np.array([cls_acc]))
+
+    print(f"\nAll outputs saved to {save_dir}")
+    return model, z_np, hmm_preds, cls_preds, hmm_final, ret_hat.cpu().numpy()
+
+
+# ============================================================
+# Main
+# ============================================================
+if __name__ == "__main__":
+
+    DATA_PATH   = r"C:\Users\Daniel\Documents\FYP\Data\sp500.xlsx"
+    TBILL_PATH  = r"C:\Users\Daniel\Documents\FYP\Data\TB3MS.csv"
+    LABEL_PATH  = r"C:\Users\Daniel\Documents\FYP\Models\HMM\hmm_baseline_001_labelled_regimes.npy"
+    SAVE_DIR    = r"C:\Users\Daniel\Documents\FYP\Models\NODE_v3"
+
+    # load regime-specific features
+    x, prices, dates, returns, scaler = load_sp500_regime_specific(
+        DATA_PATH, tbill_path=TBILL_PATH, window=20
+    )
+
+    # load HMM-derived supervised labels
+    supervised_labels = load_supervised_labels(LABEL_PATH)
+
+    assert len(supervised_labels) == len(returns), (
+        f"Label length {len(supervised_labels)} does not match "
+        f"return series length {len(returns)}. "
+        f"Check that the HMM baseline was run on the same dataset."
+    )
+
+    model, z_latent, hmm_regimes, cls_regimes, hmm_model, ret_hat = train_node_v3(
+        x                 = x,
+        returns           = returns,
+        supervised_labels = supervised_labels,
+        latent_dim        = 16,
+        n_regimes         = 2,
+        epochs            = 2000,
+        lr                = 1e-3,
+        hmm_update_every  = 50,
+        n_hmm_components  = 2,
+        w_vol             = 0.5,
+        w_smooth          = 0.01,
+        w_cls             = 0.5,
+        w_hmm             = 0.05,
+        grad_clip         = 1.0,
+        save_dir          = SAVE_DIR,
+    )
+
+    print("\nFirst 10 HMM regimes: ", hmm_regimes[:10])
+    print("First 10 CLS regimes: ", cls_regimes[:10])
+    print("Regime counts (HMM):", np.bincount(hmm_regimes))
+    print("Regime counts (CLS):", np.bincount(cls_regimes))

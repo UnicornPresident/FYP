@@ -1,0 +1,458 @@
+import os
+import torch
+import torch.nn as nn
+import numpy as np
+import pandas as pd
+import joblib
+
+from hmmlearn.hmm import GaussianHMM
+from sklearn.cluster import KMeans
+from sklearn.preprocessing import StandardScaler
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+
+# ============================================================
+# Device
+# ============================================================
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}")
+
+
+# ============================================================
+# Data Loading  (consistent with NODE pipeline)
+# ============================================================
+def load_sp500_augmented(path, tbill_path=None, window=20):
+    """
+    Load S&P 500 data with four technical indicators.
+    Optionally subtract T-bill rate to produce excess returns.
+
+    Returns
+    -------
+    x        : torch.Tensor (T, 4)  scaled feature matrix
+    prices   : np.ndarray  (T,)
+    dates    : np.ndarray  (T,)
+    returns  : np.ndarray  (T,)     raw log excess returns
+    scaler   : fitted StandardScaler
+    """
+    df      = pd.read_excel(path)
+    prices  = df["sp500"].values.astype(np.float32)
+    returns = np.diff(np.log(prices)).astype(np.float32)
+    dates   = df["Date"].values[1:]
+
+    # optional excess returns
+    if tbill_path is not None:
+        tbill = pd.read_csv(tbill_path, parse_dates=["observation_date"])
+        tbill = tbill.rename(columns={"observation_date": "date", "TB3MS": "rate"})
+        tbill = tbill.dropna().set_index("date")
+        tbill["monthly_rate"] = tbill["rate"] / 100 / 12
+        rf = tbill["monthly_rate"].reindex(
+            pd.DatetimeIndex(dates), method="nearest"
+        ).values.astype(np.float32)
+        returns = returns - rf
+
+    ret_s  = pd.Series(returns)
+    vol    = ret_s.rolling(window).std().bfill().fillna(0).values.astype(np.float32)
+    mom    = ret_s.rolling(window).sum().bfill().fillna(0).values.astype(np.float32)
+
+    gains    = np.maximum(returns, 0)
+    losses   = np.maximum(-returns, 0)
+    avg_gain = pd.Series(gains).rolling(window).mean().bfill().fillna(0).values
+    avg_loss = pd.Series(losses).rolling(window).mean().bfill().fillna(0).values
+    rs  = avg_gain / (avg_loss + 1e-8)
+    rsi = (100 - (100 / (1 + rs))).astype(np.float32)
+
+    features = np.stack([returns, vol, mom, rsi], axis=-1)
+
+    scaler   = StandardScaler()
+    features = scaler.fit_transform(features).astype(np.float32)
+
+    x = torch.tensor(features, dtype=torch.float32)
+    return x, prices[1:], dates, returns, scaler
+
+
+# ============================================================
+# Save Utilities
+# ============================================================
+def save_model(model, path):
+    torch.save(model.state_dict(), path)
+
+def save_latents_and_regimes(latents, regimes, prefix):
+    np.save(prefix + "_latents.npy", latents)
+    np.save(prefix + "_regimes.npy", regimes)
+
+def save_hmm(hmm, path):
+    joblib.dump(hmm, path)
+
+
+# ============================================================
+# lstm Architecture  (Section 2.2.3)
+# ============================================================
+class lstmLatent(nn.Module):
+    """
+    LSTM baseline (Section 2.2.3):
+        h_t = LSTM(x_t, h_{t-1})
+
+    Hidden dimension: 64.
+    Two decoders matching NODE v1/v2/v3:
+        Return decoder    : hidden(64) → 32 → 1
+        Volatility decoder: hidden(64) → 32 → 1  (Softplus)
+
+    The hidden state sequence h_t is the latent representation
+    on which the HMM is fitted.
+    """
+    def __init__(self, input_dim=4, latent_dim=64):
+        super().__init__()
+        self.latent_dim = latent_dim
+
+        self.lstm = nn.LSTM(input_dim, latent_dim, batch_first=True)
+
+        # return decoder
+        self.return_decoder = nn.Sequential(
+            nn.Linear(latent_dim, 32),
+            nn.Tanh(),
+            nn.Linear(32, 1),
+        )
+
+        # volatility decoder (non-negative)
+        self.vol_decoder = nn.Sequential(
+            nn.Linear(latent_dim, 32),
+            nn.Tanh(),
+            nn.Linear(32, 1),
+            nn.Softplus(),
+        )
+
+    def forward(self, x):
+        """
+        x : (T, input_dim)
+
+        Returns
+        -------
+        ret_hat : (T, 1)   predicted returns
+        vol_hat : (T, 1)   predicted volatility
+        zt      : (T, latent_dim)  hidden state sequence
+        """
+        # LSTM expects (batch, seq, features) — add batch dim
+        zt, _ = self.lstm(x.unsqueeze(0))   # (1, T, latent_dim)
+        zt    = zt.squeeze(0)               # (T, latent_dim)
+
+        ret_hat = self.return_decoder(zt)   # (T, 1)
+        vol_hat = self.vol_decoder(zt)      # (T, 1)
+
+        return ret_hat, vol_hat, zt
+
+
+# ============================================================
+# HMM Fitting Helpers  (consistent with baseline)
+# ============================================================
+def fit_hmm_train(z_np, n_components=2, n_iter=100, n_restarts=3):
+    """
+    Lightweight HMM for training-loop clustering signal.
+    Full covariance, consistent with baseline HMM specification.
+    """
+    best_hmm   = None
+    best_score = -np.inf
+
+    for seed in range(n_restarts):
+        try:
+            hmm = GaussianHMM(
+                n_components=n_components,
+                covariance_type="full",
+                n_iter=n_iter,
+                random_state=seed,
+            )
+            hmm.fit(z_np)
+            score = hmm.score(z_np)
+            if score > best_score:
+                best_score = score
+                best_hmm   = hmm
+        except Exception:
+            continue
+
+    return best_hmm, best_score
+
+
+def fit_hmm_final(z_np, n_components=2, n_iter=500, n_restarts=10):
+    """
+    Final HMM with k-means initialisation and multiple restarts.
+    Full covariance, consistent with baseline HMM specification.
+    Returns best model by log-likelihood.
+    """
+    best_hmm   = None
+    best_score = -np.inf
+
+    for seed in range(n_restarts):
+        try:
+            kmeans = KMeans(n_clusters=n_components, random_state=seed,
+                            n_init=10)
+            kmeans.fit(z_np)
+
+            hmm = GaussianHMM(
+                n_components=n_components,
+                covariance_type="full",
+                n_iter=n_iter,
+                random_state=seed,
+                init_params="",
+            )
+            hmm.startprob_ = np.ones(n_components) / n_components
+            hmm.transmat_  = np.full((n_components, n_components),
+                                     1 / n_components)
+            hmm.means_  = kmeans.cluster_centers_
+            # full covariance: initialise as diagonal matrices
+            hmm.covars_ = np.array([
+                np.diag(np.var(z_np, axis=0) + 1e-4)
+                for _ in range(n_components)
+            ])
+
+            hmm.fit(z_np)
+            score = hmm.score(z_np)
+
+            if score > best_score:
+                best_score = score
+                best_hmm   = hmm
+
+        except Exception:
+            continue
+
+    if best_hmm is None:
+        raise RuntimeError("All HMM restarts failed.")
+
+    states_used = len(np.unique(best_hmm.predict(z_np)))
+    print(f"Final HMM: log-likelihood={best_score:.2f}  "
+          f"states used={states_used}/{n_components}")
+    return best_hmm, best_score
+
+
+# ============================================================
+# Regime Summary  (kept from your original — useful diagnostic)
+# ============================================================
+def print_regime_summary(returns, regimes, n_components=2):
+    """
+    Per-regime summary statistics matching Section 2.4.2 criteria.
+    """
+    regime_df = pd.DataFrame({"return": returns, "regime": regimes})
+    stats = regime_df.groupby("regime")["return"].agg(["mean", "std", "count"])
+    stats["sharpe"]     = stats["mean"] / stats["std"]
+    stats["ann_return"] = stats["mean"] * 12
+    stats["ann_vol"]    = stats["std"] * np.sqrt(12)
+    stats["ann_sharpe"] = stats["ann_return"] / stats["ann_vol"]
+    stats["pct_obs"]    = stats["count"] / stats["count"].sum() * 100
+
+    print("\n" + "=" * 65)
+    print("REGIME SUMMARY STATISTICS")
+    print("=" * 65)
+    print(f"{'Regime':<8} {'Mean':>9} {'Std':>9} {'Sharpe':>9} "
+          f"{'AnnRet':>9} {'AnnVol':>9} {'AnnSR':>9} "
+          f"{'Count':>7} {'%Obs':>7}")
+    print("-" * 65)
+    for idx, row in stats.iterrows():
+        print(f"{idx:<8} {row['mean']:>9.4f} {row['std']:>9.4f} "
+              f"{row['sharpe']:>9.4f} {row['ann_return']:>9.4f} "
+              f"{row['ann_vol']:>9.4f} {row['ann_sharpe']:>9.4f} "
+              f"{int(row['count']):>7} {row['pct_obs']:>6.1f}%")
+
+    # duration analysis
+    print("\nREGIME DURATION ANALYSIS")
+    print("=" * 65)
+    durations = {i: [] for i in range(n_components)}
+    cur, run  = regimes[0], 1
+    for r in regimes[1:]:
+        if r == cur:
+            run += 1
+        else:
+            durations[cur].append(run)
+            cur, run = r, 1
+    durations[cur].append(run)
+
+    print(f"{'Regime':<8} {'AvgDur':>10} {'Min':>6} {'Max':>6} {'Spells':>8}")
+    print("-" * 65)
+    for idx, durs in durations.items():
+        if durs:
+            print(f"{idx:<8} {np.mean(durs):>10.1f} {np.min(durs):>6} "
+                  f"{np.max(durs):>6} {len(durs):>8}")
+
+    # transition matrix
+    print("\nEMPIRICAL TRANSITION MATRIX")
+    print("=" * 65)
+    tc = np.zeros((n_components, n_components))
+    for t in range(len(regimes) - 1):
+        tc[regimes[t], regimes[t + 1]] += 1
+    tp = tc / (tc.sum(axis=1, keepdims=True) + 1e-8)
+    print("      " + "  ".join([f"→{j:>6}" for j in range(n_components)]))
+    for i in range(n_components):
+        print(f"From {i}:" + "  ".join([f"{tp[i,j]:>8.4f}"
+                                         for j in range(n_components)]))
+
+    # Section 2.4.2 plausibility checks
+    print("\nECONOMIC PLAUSIBILITY CHECKS  (Section 2.4.2)")
+    print("=" * 65)
+    n_sw = sum(1 for t in range(len(regimes) - 1) if regimes[t] != regimes[t + 1])
+    print(f"Regime switches : {n_sw:>4}  "
+          f"({'OK' if 10 <= n_sw <= 20 else 'WARNING: outside 10-20'})")
+
+    sr_spread = stats["ann_sharpe"].max() - stats["ann_sharpe"].min()
+    print(f"Ann Sharpe spread: {sr_spread:.4f}  "
+          f"({'OK' if sr_spread > 0.3 else 'WARNING: regimes not distinct'})")
+
+    dom_pct = stats["pct_obs"].max()
+    print(f"Dominant regime : {dom_pct:.1f}%  "
+          f"({'OK' if dom_pct < 95 else 'WARNING: regime collapse'})")
+
+    all_durs = [d for durs in durations.values() for d in durs]
+    avg_dur  = np.mean(all_durs) if all_durs else 0
+    print(f"Avg duration    : {avg_dur:.1f} months  "
+          f"({'OK' if 1 < avg_dur < 120 else 'WARNING: outside 1-120 range'})")
+
+    print("=" * 65)
+    return stats
+
+
+# ============================================================
+# Training
+# ============================================================
+def train_lstm(
+    x,
+    returns,
+    latent_dim       = 64,
+    epochs           = 2000,
+    lr               = 1e-3,
+    hmm_update_every = 50,
+    n_hmm_components = 2,
+    w_vol            = 0.5,
+    w_hmm            = 0.05,
+    grad_clip        = 1.0,
+    save_dir         = r"C:\Users\Daniel\Documents\FYP\Models\lstm",
+):
+    """
+    Train lstm baseline.  Loss function mirrors NODE variants:
+        L = return_loss + 0.5 · vol_loss - 0.05 · hmm_loglik
+
+    No smoothness loss — the lstm does not produce a continuous
+    latent trajectory so ||dz/dt||² is not applicable here.
+
+    Parameters match Section 2.3 training details.
+    """
+    os.makedirs(save_dir, exist_ok=True)
+
+    T  = x.shape[0]
+    x  = x.to(device)
+
+    # targets
+    ret_target = torch.tensor(returns, dtype=torch.float32).unsqueeze(-1).to(device)
+    vol_target = (
+        pd.Series(returns).rolling(20).std().bfill().fillna(0).values
+        .astype(np.float32)
+    )
+    vol_target = torch.tensor(vol_target, dtype=torch.float32).unsqueeze(-1).to(device)
+
+    model     = lstmLatent(input_dim=4, latent_dim=latent_dim).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    scheduler = ReduceLROnPlateau(
+        optimizer, mode="min", factor=0.5, patience=100, min_lr=1e-6
+    )
+    mse = nn.MSELoss()
+
+    current_hmm    = None
+    current_loglik = 0.0
+
+    print(f"\nTraining lstm  |  T={T}  latent_dim={latent_dim}  epochs={epochs}")
+    print(f"Loss weights: vol={w_vol}  hmm={w_hmm}")
+    print(f"HMM: k={n_hmm_components}  covariance=full  "
+          f"update every {hmm_update_every} epochs")
+    print("-" * 65)
+
+    for epoch in range(epochs):
+        model.train()
+        optimizer.zero_grad()
+
+        ret_hat, vol_hat, zt = model(x)
+
+        return_loss = mse(ret_hat, ret_target)
+        vol_loss    = mse(vol_hat, vol_target)
+
+        # periodic HMM refitting — every 50 epochs, consistent with NODEs
+        if epoch % hmm_update_every == 0:
+            z_np = zt.detach().cpu().numpy()
+            hmm_temp, loglik = fit_hmm_train(
+                z_np, n_components=n_hmm_components, n_iter=100, n_restarts=3
+            )
+            if hmm_temp is not None:
+                current_hmm    = hmm_temp
+                current_loglik = loglik
+
+        total_loss = (
+            return_loss
+            + w_vol * vol_loss
+            - w_hmm * current_loglik
+        )
+
+        total_loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        optimizer.step()
+        scheduler.step(total_loss)
+
+        if epoch % 100 == 0:
+            lr_now = optimizer.param_groups[0]["lr"]
+            print(
+                f"Epoch {epoch:>5}  |  "
+                f"ret={return_loss.item():.5f}  "
+                f"vol={vol_loss.item():.5f}  "
+                f"hmm_ll={current_loglik:.2f}  |  "
+                f"lr={lr_now:.2e}"
+            )
+
+    # ── Final evaluation ──────────────────────────────────────────────────
+    model.eval()
+    with torch.no_grad():
+        ret_hat, vol_hat, zt = model(x)
+
+    z_np = zt.cpu().numpy()
+
+    print("\nFitting final HMM on converged latent states ...")
+    hmm_final, final_loglik = fit_hmm_final(
+        z_np, n_components=n_hmm_components, n_iter=500, n_restarts=10
+    )
+    regimes_final = hmm_final.predict(z_np)
+
+    # regime summary
+    print_regime_summary(returns, regimes_final, n_components=n_hmm_components)
+
+    # ── Save  (filenames match analysis.py expectations) ─────────────────
+    prefix = os.path.join(save_dir, "lstm")
+    save_model(model, prefix + "_model.pt")
+    save_latents_and_regimes(z_np, regimes_final, prefix)   # → lstm_latents.npy, lstm_regimes.npy
+    save_hmm(hmm_final, prefix + "_hmm.pkl")                # → lstm.pkl
+    np.save(prefix + "_ret_hat.npy", ret_hat.cpu().numpy())
+    np.save(prefix + "_vol_hat.npy", vol_hat.cpu().numpy())
+
+    print(f"\nAll outputs saved to {save_dir}")
+    return model, z_np, regimes_final, hmm_final, ret_hat.cpu().numpy()
+
+
+# ============================================================
+# Main
+# ============================================================
+if __name__ == "__main__":
+
+    DATA_PATH  = r"C:\Users\Daniel\Documents\FYP\Data\sp500.xlsx"
+    TBILL_PATH = r"C:\Users\Daniel\Documents\FYP\Data\TB3MS.csv"
+    SAVE_DIR   = r"C:\Users\Daniel\Documents\FYP\Models\LSTM"
+
+    x, prices, dates, returns, scaler = load_sp500_augmented(
+        DATA_PATH, tbill_path=TBILL_PATH, window=20
+    )
+
+    model, z_latent, regimes, hmm_model, ret_hat = train_lstm(
+        x                = x,
+        returns          = returns,
+        latent_dim       = 64,
+        epochs           = 2000,
+        lr               = 1e-3,
+        hmm_update_every = 50,
+        n_hmm_components = 2,
+        w_vol            = 0.5,
+        w_hmm            = 0.05,
+        grad_clip        = 1.0,
+        save_dir         = SAVE_DIR,
+    )
+
+    print("\nFirst 10 regimes:", regimes[:10])
+    print("Regime counts:   ", np.bincount(regimes))
